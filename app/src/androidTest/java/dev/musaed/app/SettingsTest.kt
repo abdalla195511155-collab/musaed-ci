@@ -1,5 +1,6 @@
 package dev.musaed.app
 
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isToggleable
@@ -66,7 +67,18 @@ class SettingsTest : AppUiTest() {
         // hasText here resolves to that member, not to the SemanticsMatcher. That is a compile
         // error, and it is exactly what broke the first attempt at this fix.
         val saveLabel = androidx.compose.ui.test.hasText("حفظ")
-        val tokenField = compose.onNode(hasSetTextAction() and hasAnySibling(saveLabel))
+        // The field is the one carrying the show/hide eye, which nothing else on this screen has.
+        // The sibling-save-button match alone was ambiguous: the system prompt field also sits in a
+        // row with a save button ("حفظ التعليمات"), so two nodes matched and the click threw.
+        val tokenField = compose.onNode(
+            hasSetTextAction() and androidx.compose.ui.test.hasAnyDescendant(
+                androidx.compose.ui.test.hasContentDescription("إظهار التوكن", substring = true)
+            )
+        )
+        // Text entry needs the field focused; the node is found by its sibling rather than by a
+        // tap, so nothing has focused it yet and the previous attempt failed with "Failed to
+        // perform text input".
+        tokenField.performClick()
         tokenField.performTextClearance()
         tokenField.performTextInput("ghp_instrumented_token")
         compose.onNode(saveLabel and hasAnySibling(hasSetTextAction())).performClick()
