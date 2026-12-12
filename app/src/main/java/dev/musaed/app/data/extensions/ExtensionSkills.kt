@@ -9,19 +9,89 @@ package dev.musaed.app.data.extensions
  */
 class ExtensionSkills(
     private val records: () -> List<InstallRecord> = { emptyList() },
-    private val readFile: (InstallRecord, String) -> String? = { _, _ -> null }
+    private val readFile: (InstallRecord, String) -> String? = { _, _ -> null },
+    /**
+     * The servers this user has set up, by name. A plugin's files talk about categories
+     * (`~~data warehouse`), and the model has to be told which of them exist here.
+     */
+    private val connected: () -> Set<String> = { emptySet() }
 ) {
 
-    fun catalog(maxChars: Int = 2_000): String {
-        val builder = StringBuilder()
-        for (record in enabled()) {
-            for (skill in record.skills) {
-                val line = "- ${skill.name}: ${skill.description.ifBlank { record.description }}"
-                if (builder.length + line.length > maxChars) return builder.toString().trim()
-                builder.append(line).append('\n')
+    /**
+     * A plugin file with the connector note it needs, when it uses `~~category`.
+     *
+     * The text is handed over as the plugin wrote it and the note follows it, so nothing in the
+     * plugin's own instructions is rewritten and nothing is claimed on its behalf.
+     */
+    private fun withConnectors(record: InstallRecord, text: String): String {
+        if (!text.contains("~~")) return text
+        // The installed copy keeps the component's own folder in the path, and older installs did
+        // not, so both layouts are tried before the note is dropped.
+        val doc = listOf(
+            "CONNECTORS.md",
+            record.name.trim('/') + "/CONNECTORS.md",
+            record.sourcePath.trim('/') + "/CONNECTORS.md"
+        )
+            .filter { it.isNotBlank() }
+            .firstNotNullOfOrNull { readFile(record, it) }
+        val footer = ConnectorPlaceholders.footer(
+            text = text,
+            connectorsDoc = doc,
+            connected = connected().map { it.trim().lowercase() }.toSet()
+        ) ?: return text
+        return text.trimEnd() + "\n\n" + footer + "\n"
+    }
+
+    /**
+     * One line per skill of every enabled component: what it is, and how to read it.
+     *
+     * The path is `<component>/<path inside it>`, which is the form `read_skill_file` resolves,
+     * so the model can choose a skill from its description and then read the file itself instead
+     * of waiting for the user to type the name.
+     */
+    fun catalog(maxChars: Int = 8_000): String {
+        // Every installed skill has to appear. A budget that silently stops halfway leaves the
+        // model unable to choose the skills it was never told about, and the plugin's own order
+        // decides which ones vanish. So the budget shortens descriptions, never the list.
+        val entries = enabled().flatMap { record ->
+            // `disable-model-invocation: true` is the user's skill, not the model's: it stays out
+            // of this list so the model cannot reach for it, and stays in the `/` menu.
+            record.skills.filter { it.modelInvocable }.map { skill ->
+                // entryPath is the path as installed, which is what read_skill_file resolves and
+                // what the model has to be given: the plugin's own folder is already part of it.
+                listOf(
+                    skill.name,
+                    listOf(skill.description.ifBlank { record.description }, skill.whenToUse)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" "),
+                    skill.entryPath
+                )
             }
         }
-        return builder.toString().trim()
+        if (entries.isEmpty()) return ""
+        fun render(description: (String) -> String): String = entries.joinToString("\n") {
+            "- ${it[0]}: ${description(it[1])} (read ${it[2]})"
+        }
+        val full = render { it }
+        if (full.length <= maxChars) return full
+        val firstSentence = render { text ->
+            val cut = text.indexOf(". ")
+            if (cut > 0) text.take(cut + 1) else text
+        }
+        if (firstSentence.length <= maxChars) return firstSentence
+        return entries.joinToString("\n") { "- ${it[0]} (read ${it[2]})" }
+    }
+
+    /**
+     * What a skill says about how it runs: its own model, and the tools it is allowed.
+     *
+     * Empty model means the conversation's own; an empty tool list means no restriction, which is
+     * the same as Claude's default and the opposite of "no tools at all".
+     */
+    fun policy(recordId: String, entryPath: String): SkillPolicy? {
+        val record = records().firstOrNull { it.id == recordId } ?: return null
+        val skill = record.skills.firstOrNull { it.entryPath == entryPath } ?: return null
+        return SkillPolicy(model = skill.model, allowedTools = skill.allowedTools)
     }
 
     /** Bodies for the skills this message named, within a character budget. */
@@ -70,7 +140,8 @@ class ExtensionSkills(
         val record = records().firstOrNull { it.id == recordId } ?: return null
         if (!record.enabled) return null
         if (record.skills.none { it.entryPath == entryPath }) return null
-        return readFile(record, entryPath)
+        val text = readFile(record, entryPath) ?: return null
+        return withConnectors(record, RelativeLinks.rewrite(text, entryPath, record.name))
     }
 
     /**
@@ -83,17 +154,23 @@ class ExtensionSkills(
      */
     fun readNamedFile(path: String): String? {
         val clean = path.trim().removePrefix("/")
-        if (clean.isEmpty() || clean.contains("..")) return null
+        if (clean.isEmpty()) return null
         val cut = clean.indexOf('/')
         if (cut <= 0) return null
         val component = clean.substring(0, cut).lowercase()
         val rest = clean.substring(cut + 1).trim()
         if (rest.isEmpty()) return null
         val record = enabled().firstOrNull { it.name.lowercase() == component } ?: return null
-        val candidates = listOf(rest, record.sourcePath.trim('/') + "/" + rest, clean)
+        // A path may move around inside its own component - `skills/x/../y/SKILL.md` is a path a
+        // person would write - but it may not climb out of it, and the resolver is where that is
+        // decided rather than a blanket refusal of `..`.
+        val inside = RelativeLinks.resolve(rest, "") ?: return null
+        val candidates = listOf(inside, record.sourcePath.trim('/') + "/" + inside, "$component/$inside")
         for (candidate in candidates) {
             if (candidate.isBlank()) continue
-            readFile(record, candidate)?.let { return it }
+            readFile(record, candidate)?.let {
+                return RelativeLinks.rewrite(it, "$component/$inside", record.name)
+            }
         }
         return null
     }
@@ -103,6 +180,23 @@ class ExtensionSkills(
         record.skills.map { it.name to record.name }
     }
 
+    /**
+     * Skills a plugin hid from the user's `/` list. The model still sees them in the catalog: that
+     * is what `user-invocable: false` means, and hiding one from the model as well would make the
+     * plugin's own routing instructions point at nothing.
+     */
+    fun hiddenNames(): Set<String> = enabled()
+        .flatMap { it.skills }
+        .filter { !it.userInvocable }
+        .map { it.name.trim().lowercase() }
+        .toSet()
+
     /** Skills the model can see right now: enabled records only. */
     fun enabled(): List<InstallRecord> = records().filter { it.enabled && it.skills.isNotEmpty() }
 }
+
+/** A skill's own instructions about the model and the tools it runs with. */
+data class SkillPolicy(
+    val model: String = "",
+    val allowedTools: List<String> = emptyList()
+)
