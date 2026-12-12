@@ -1,0 +1,119 @@
+# Claude conformance
+
+One row per behaviour of Claude's add-on handling: what Claude does, what Musaed does, where it
+lives in our code, and the file in the reference repository that demonstrates it. Built from a
+read of `anthropics/knowledge-work-plugins` at `main` and Anthropic's own plugin and skill
+documentation, not from a list of bugs.
+
+Status is one of:
+
+- **matching** - the behaviour is the same, and a test says so.
+- **different** - Musaed does something else, with the reason. Some of these are ours by choice and
+  are not going to change; the reason says which.
+- **missing** - Claude does it and Musaed does not.
+
+Reference files are named relative to the plugin they belong to, in
+`anthropics/knowledge-work-plugins`. "Docs" means the Claude Code documentation page named in the
+row.
+
+## Manifest and packaging
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| A plugin is a folder with `.claude-plugin/plugin.json` | The manifest names the plugin; it is optional when the standard layout is present | The manifest is how a plugin root is found at all | `ClaudePlugin.kt:93`, `pluginRoots` | `finance/.claude-plugin/plugin.json` | different - a folder with `skills/` and no manifest is not offered as a plugin |
+| `name`, `version`, `description`, `author` | Read and shown | Read and shown | `ClaudePlugin.kt:93-115`, `ExtensionInstaller.kt:382` | `finance/.claude-plugin/plugin.json` | matching |
+| `homepage`, `keywords` | Shown in the plugin's details | Parsed and then not shown anywhere | `ClaudePlugin.kt:22-24` | `finance/.claude-plugin/plugin.json` | different - parsed but unused |
+| `license` | Shown | Read, and a missing one is a warning on the review screen | `ExtensionInstaller.kt:226`, `:382` | `finance/LICENSE` | matching |
+| `displayName` | Shown instead of the name | Ignored | - | Docs, plugin manifest reference | missing |
+| Component paths declared in the manifest (`skills`, `commands`, `agents`, `hooks`, `mcpServers`, `lspServers`, `outputStyles`) | A component can live outside its default folder | Only the default folders are scanned | `ClaudePlugin.kt:137-200` | Docs, plugin manifest reference | missing |
+| Inline component definitions in the manifest | A command or agent can be defined in `plugin.json` | Ignored | - | Docs, plugin manifest reference | missing |
+| `userConfig` (values the user is prompted for) | Prompted at install, substituted into `${user_config.KEY}` | No config surface for an imported plugin | - | Docs, plugin manifest reference | missing |
+| `${CLAUDE_PLUGIN_ROOT}` in paths and configs | Substituted | Ignored | - | Docs, plugin manifest reference | missing |
+| `dependencies` between plugins | Installed as a dependency | Ignored for a Claude plugin (the app's own manifest format has them) | `ExtensionManifest.kt:17` | Docs, plugin manifest reference | missing |
+| `defaultEnabled` | Installs enabled or disabled as declared | Everything installs enabled | `ExtensionStore.kt:181-205` | Docs, plugin manifest reference | missing |
+| Unrecognized top-level keys | Stripped, and `claude plugin validate` warns | Ignored silently (`ignoreUnknownKeys`) | `ClaudePlugin.kt:88` | Docs, plugin manifest reference | different - no warning reaches the user |
+| Path containment | A path outside the plugin root is an error | Reads are contained to the installed copy | `ExtensionStore.kt:163-171` | Docs, plugin manifest reference | matching |
+
+## Marketplace and install
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| `.claude-plugin/marketplace.json` as a catalog | Added once, then plugins install by name | No marketplace concept: one tree URL per install | no occurrence of "marketplace" in `app/src/main` | `.claude-plugin/marketplace.json` | missing |
+| `plugin@marketplace` install | The install unit | Not supported | - | `README.md` install block | missing |
+| `git-subdir` sources pinned to a sha | Fetched from another repository at that sha | Not supported | - | `.claude-plugin/marketplace.json` (`noibu`) | missing |
+| Install scopes (user, project, local) | Three scopes | One install per app | `ExtensionStore.kt` | Docs, plugins overview | missing - one device, one install |
+| Enable and disable | `/plugin` toggle | Toggle on the component screen | `ExtensionStore.setEnabled` | Docs, plugins overview | matching |
+| Updates pinned by `version` | A new version is what triggers an update | Pinned by the commit it was installed from; `version` is shown | `InstallRecord.active.commit`, `UpdateCheck` | `finance/.claude-plugin/plugin.json` | different - the commit is the stronger pin, and the app's rule |
+| Validation before install | `claude plugin validate` | The app's own manifest checks, and a refusal list | `ManifestParser`, `ExtensionInstaller.kt:62-130` | Docs, plugin manifest reference | different - no Claude-format validator, only what the importer can read |
+
+## Skills
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| `skills/<name>/SKILL.md` is a skill | Discovered in the folder | Discovered in the folder | `ClaudePlugin.kt:137-200` | `finance/skills/reconciliation/SKILL.md` | matching |
+| Frontmatter `name` and `description` | Shown, and used to decide when to load | Read and shown | `ClaudePlugin.kt:252-262` | `finance/skills/reconciliation/SKILL.md:1-4` | matching |
+| A missing description falls back to the first line of the body | Yes | For the app's own skills; for a plugin's it falls back to the plugin's description | `SkillsRepository.kt:206-208` vs `ExtensionSkills.kt:22-30` | `finance/skills/reconciliation/SKILL.md` | different |
+| `when_to_use` | Appended to the description in the listing | Appended to the skill's line in the model's catalog | `ClaudePlugin.kt:270-280`, `ExtensionSkills.kt:52-75` | Docs, skills frontmatter | matching - `FrontMatterKeysTest` |
+| `argument-hint` | Shown during autocomplete | Carried on the skill and shown with it in the `/` menu | `ClaudePlugin.kt:270-280`, `ChatViewModel.kt:290-310` | `finance/skills/reconciliation/SKILL.md:4` | matching - `FrontMatterKeysTest` |
+| `user-invocable: false` | Hidden from `/`, still available to the model | Hidden from the `/` menu and from typed tokens, still named in the model's catalog | `ChatViewModel.kt:276-291`, `ClaudePlugin.kt:264-273`, `ChatRepository.kt:276-303` | `partner-built/zoom-plugin/skills/rtms/SKILL.md:4` | matching - `UserInvocableTest`, and the flag is proved on zoom-plugin (`false`), apollo (`true`) and finance (absent) |
+| `disable-model-invocation: true` | The model may not invoke it | Kept out of the model's catalog, still offered in the `/` menu | `ClaudePlugin.kt:270-280`, `ExtensionSkills.kt:56-60` | Docs, skills frontmatter | matching - `FrontMatterKeysTest` |
+| `context: fork`, `model`, `allowed-tools` | Skill runs in its own context, model and tool set | All three. `model` and `allowed-tools` apply to the turn; a `context: fork` skill is offered as `musaed__run_skill`, and that call runs one nested completion holding only the skill's body and the request, on the skill's model, with no tools, returning one result. Limits, by design: the fork cannot see the conversation unless the request carries what it needs, it cannot fork again (no tools inside it), and its progress is one tool step rather than a stream | `ForkedSkill.kt`, `ClaudePlugin.kt:38-52`, `ChatRepository.kt:495-530, 840-905`, `OpenAiClient.kt:55-72` | Docs, skills frontmatter | matching - `SkillModelToolsTest` and `ForkedSkillTest`, with the three limits stated here rather than left to be discovered |
+| Folded and block scalars, lists, nested keys in frontmatter | Full YAML | Folded (`>`) and literal (`|`) block scalars, quoted values, plain multi-line values, lists, and nested keys kept under their parent; a skill with no description is described by the first real line of its body | `FrontMatter.kt`, `ClaudePlugin.kt:250-275` | `partner-built/brand-voice/skills/discover-brand/SKILL.md:3`, `partner-built/zoom-plugin/skills/zoom-mcp/whiteboard/SKILL.md:3`, `partner-built/apollo/skills/prospect/SKILL.md:3` | matching - `FrontMatterTest` |
+| Namespacing (`/plugin:skill`) | Every component is namespaced under the plugin | The component-qualified token is accepted everywhere a bare one is, and the `/` menu qualifies a name only when more than one component offers it, so an ordinary name stays what the user types | `SkillSelection.qualified`, `ChatViewModel.kt:275-300`, `ChatRepository.kt:250-285` | Docs, plugins overview | matching - `SkillNamespaceTest`, proved with two components that both ship `reconciliation` |
+| Files next to a skill (`references/`, `scripts/`) | Stay with the skill and are readable | Kept with the skill; scripts make the whole plugin uninstallable | `ClaudePlugin.kt:160-186`, `:57` | `bio-research/skills/single-cell-rna-qc/scripts/` | different - code execution is refused on purpose |
+| The model chooses a skill from its description | Yes, and reads the body itself | Yes, since the catalog names each skill's file and the prompt says to read it | `ChatRepository.kt:995-1066`, `ExtensionSkills.kt:22`, `SkillsRepository.kt:160` | `finance/skills/reconciliation/SKILL.md` | matching |
+| The user can invoke a skill directly | `/skill-name` | `/skill-name` in the composer | `ChatRepository.resolveSkillBlock` | Docs, skills | matching |
+| A skill name in ordinary text loads it | No: the model decides | No longer: removed with the description-driven selection | `ChatRepository.kt:1038-1050` | - | matching |
+| Name and description are always in context; the body only when used | Yes | Yes. Every list keeps every skill: a budget shortens descriptions to their first sentence and then to names and files, and never drops a skill. A reference file longer than one read says in its own text how much of it is shown | `SkillsRepository.kt:160-190`, `AddOns.kt:107-130`, `ExtensionSkills.kt:52`, `SkillFiles.kt:44-58` | Docs, plugins overview | matching - `SkillCatalogCapTest`, proved with sixty skills that do not fit and a file cut mid-way |
+| Arguments (`$ARGUMENTS`) substituted into the body | Yes | Substituted with the words typed after the name, and with nothing on a later turn so the placeholder never reads as content | `SkillSelection.kt:107-135`, `ChatRepository.kt:1040-1080` | `product-management/skills/sprint-planning/SKILL.md:17` | matching - `FrontMatterKeysTest` |
+
+## Commands, agents and hooks
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| `commands/*.md` become slash commands | Yes | Not imported at all, and the review screen does not say so | `ExtensionInstaller.kt:340-350` | `product-management/commands/brainstorm.md` | missing |
+| Commands merged into skills | A command file is a skill with a body | Not applicable | - | Docs, skills | missing |
+| `agents/*.md` are subagents | Yes | Not imported | `ExtensionInstaller.kt:340-350` | `partner-built/brand-voice/agents/` | missing |
+| `hooks/hooks.json` runs at lifecycle points | Yes | Not imported, and not supported on purpose: there are no hook points, and a hook is code execution | - | Docs, plugins overview | missing - deliberate |
+| `lspServers`, `outputStyles`, `experimental.themes` | Loaded | Not imported | - | Docs, plugin manifest reference | missing |
+
+## Connectors
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| `.mcp.json` `mcpServers` with an `http` url | Connected | Read, shown, connected after approval | `ClaudePlugin.kt:117-130`, `McpRuntime` | `finance/.mcp.json` (`bigquery`, `slack`) | matching |
+| A server declared with an empty url | A placeholder, not connected | Shown as declared and not configured | `ClaudePlugin.kt:38-44` | `finance/.mcp.json` (`snowflake`, `databricks`) | matching |
+| `oauth` (clientId, callbackPort) | The server signs the user in | Dropped; imported as a plain http url | `ClaudePlugin.kt:117-130` | `finance/.mcp.json` (`slack`) | missing |
+| `headers` on a server | Sent with each request | Dropped | `ClaudePlugin.kt:117-130` | Docs, MCP | missing |
+| `command`/`args` (stdio servers) | Supported | Dropped: the app only speaks http | `ClaudePlugin.kt:117-130` | Docs, MCP | missing - deliberate, there is no process to run one |
+| `CONNECTORS.md` and the `~~category` placeholders | The category is replaced by the server the user connected | Read from the plugin's own table and answered under each file that uses one: the server that is set up, or plainly that nothing is and what the plugin offers | `ConnectorPlaceholders.kt`, `ExtensionSkills.kt:20-45` | `finance/CONNECTORS.md:13-19`, `finance/skills/journal-entry/SKILL.md:35`, `product-management/skills/stakeholder-update/SKILL.md:38` | matching - `ConnectorPlaceholderTest`, proved on finance (a category with no server) and product-management (five) |
+| A connector's tools go through an approval | Permission modes per tool | A card per call, with a policy per tool | `ChatRepository.runTool`, `ToolBridge.needsApproval` | Docs, plugin security | different - the app's approval is per call by default |
+
+## Files and references
+
+| Behaviour | Claude | Musaed | Our code | Reference | Status |
+| --- | --- | --- | --- | --- | --- |
+| A skill can point at a file next to it and the model reads it | Yes, with its file tools | Yes, through `read_skill_file` | `SkillFiles.kt:24-44` | `finance/skills/reconciliation/SKILL.md` | matching |
+| A relative link (`../../CONNECTORS.md`) resolves | Relative to the skill | Resolved where the file sits and written into the body as `<component>/<path>`, the form the file tool takes; a link that leaves the component is marked and stays unreadable, and `..` inside the component is allowed | `RelativeLinks.kt`, `ExtensionSkills.kt:120-160` | `finance/skills/journal-entry/SKILL.md:9`, `product-management/skills/write-spec/SKILL.md:9` | matching - `RelativeLinkTest`, proved on finance and product-management |
+| A file read is capped | Chunked reads | 20,000 characters per read | `SkillFiles.kt:18` | - | different - one read, one cap |
+
+## What Musaed has that Claude does not
+
+| Behaviour | Why it is here |
+| --- | --- |
+| `musaed.extension.json` (`ExtensionManifest.kt:27-49`) | One manifest for the app's own add-ons and connectors, with type, runtime, source pin and integrity. A Claude plugin is synthesised into it at install. |
+| A permissions model and a publisher badge (`Capabilities.kt`, `InstallPlan.kt:8-30`) | The app tells the user what a component may do before it is installed. Claude has no per-component permission list. |
+| Scripts refused, network guarded (`ClaudePlugin.kt:57`, `PythonRuntime`) | A plugin that ships code is not installed; Python runs with no network. Deliberate. |
+| Project instructions and the untrusted-content rule (`ChatRepository.buildSystemPrompt`) | Part of the app's prompt, with no counterpart in the format. |
+
+## How this list stays true
+
+- After every fix, the whole list is re-read, not only the rows the fix touched. A fix for one row
+  can make another row wrong, and the row it made wrong is the one nobody looks at.
+- A row marked **matching** names a test, and the test starts where the row starts: it drives the
+  entry point the row is about, not something next to it.
+- A behaviour that holds for one plugin is not matching. Each of these fixes is proved on a second
+  plugin of a different shape - finance (skills only) and product-management (skills and commands),
+  with bio-research (skills with `scripts/`) as the third when scripts are involved.
+- At the end, someone who did not write the fixes reads this page against the code, and their
+  findings are rows here before they are anything else.
