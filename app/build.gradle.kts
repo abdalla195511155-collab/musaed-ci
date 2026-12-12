@@ -1,0 +1,166 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
+    id("com.chaquo.python")
+}
+
+android {
+    namespace = "dev.musaed.app"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "dev.musaed.app"
+        minSdk = 26
+        targetSdk = 35
+        // Every CI build gets its own version, so the phone can say which build it is running.
+        // GITHUB_RUN_NUMBER is set by Actions and only ever increases for the repo; a local build
+        // falls back to the last released number.
+        val ciBuild = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()
+        versionCode = ciBuild?.let { 10_000 + it } ?: 48
+        versionName = ciBuild?.let { "1.48.$it" } ?: "1.48.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Python 3.12 and newer is 64-bit only: arm64 for the phone, x86_64 for the emulator.
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+}
+
+// Robolectric downloads its android-all jar from Maven Central the first time a test runs. On a
+// runner where that one request fails, every screen test dies for a reason that has nothing to do
+// with the code. Gradle resolves the same artifact through the build's own retries, and the tests
+// then run offline against that copy.
+val robolectricRuntime: Configuration by configurations.creating
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    implementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.navigation:navigation-compose:2.8.4")
+
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
+
+    // JVM render tests: Robolectric drives the real composables on the JVM, so the fast gate
+    // proves screen behaviour without an emulator.
+    testImplementation(composeBom)
+    testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+
+    // Instrumented UI tests: these drive the real app on a device or emulator.
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    // The system file picker is another app; only the device UI can drive it.
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    robolectricRuntime("org.robolectric:android-all-instrumented:14-robolectric-10818077-i6")
+}
+
+val robolectricJars = tasks.register<Copy>("robolectricJars") {
+    from(robolectricRuntime)
+    into(layout.buildDirectory.dir("robolectric-jars"))
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(robolectricJars)
+    systemProperty("robolectric.offline", "true")
+    systemProperty(
+        "robolectric.dependency.dir",
+        layout.buildDirectory.dir("robolectric-jars").get().asFile.absolutePath
+    )
+}
+
+/**
+ * The Python the run_python tool executes. CPython 3.12 with the packages a document job needs:
+ * openpyxl for workbooks, pdfplumber for PDFs, pandas/numpy for tables. Everything is built into
+ * the APK at build time, so the phone runs Python offline and never sends a document anywhere.
+ */
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        pip {
+            // pypdfium2, which pdfplumber pulls in to render pages as images, publishes Android
+            // wheels for arm64 and armv7 only: there is no x86_64 one, so the emulator build
+            // stops on it. Nothing here renders a page as an image, so the requirements are
+            // listed explicitly and --no-deps keeps pip from asking for a package that does not
+            // exist for every ABI the app ships.
+            options("--no-deps")
+            install("openpyxl==3.1.5")
+            install("et_xmlfile")
+            install("pdfplumber==0.11.4")
+            install("pdfminer.six==20231228")
+            install("Pillow==11.0.0")
+            install("pandas==2.1.3")
+            install("numpy==1.26.2")
+            install("python-dateutil")
+            install("pytz")
+            install("tzdata")
+            install("charset-normalizer")
+            install("cryptography==42.0.8")
+            install("cffi")
+            install("pycparser")
+            // --no-deps also skips Chaquopy's own native support libraries, and without them the
+            // extension modules fail at import with "library libffi.so not found" rather than at
+            // build time. These are the ones this set of packages needs.
+            install("chaquopy-libffi")
+            install("chaquopy-libcxx")
+            install("chaquopy-libjpeg")
+            install("chaquopy-freetype")
+            install("chaquopy-openblas")
+            install("chaquopy-libgfortran")
+        }
+    }
+}

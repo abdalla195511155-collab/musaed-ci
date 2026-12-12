@@ -1,0 +1,60 @@
+package dev.musaed.app.ui.files
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.musaed.app.data.DamageReport
+import dev.musaed.app.data.Artifact
+import dev.musaed.app.data.ArtifactStore
+import dev.musaed.app.data.FileIngestor
+import dev.musaed.app.data.FileRecord
+import dev.musaed.app.data.FileRecordStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * The Files screen: the files the user brought in, and the files the assistant produced, in one
+ * place. They are two stores on disk (a record of what arrived, an artifact of what was written),
+ * but a person thinks of both as "the files", so the screen shows both and a tool's own message
+ * about where its output went is true.
+ */
+class FilesViewModel(
+    private val records: FileRecordStore,
+    private val ingestor: FileIngestor,
+    private val context: Context,
+    private val artifacts: ArtifactStore
+) : ViewModel() {
+
+    val files: StateFlow<List<FileRecord>> = records.records
+
+    /** Set when files.json could not be read: the screen says so instead of looking like day one. */
+    val damaged: StateFlow<DamageReport?> = records.damaged
+
+    fun dismissDamage() = records.dismissDamage()
+
+    /** What tools wrote: write_file, run_python, and anything a skill produced. */
+    val outputs: StateFlow<List<Artifact>> = artifacts.artifacts
+
+    fun deleteArtifact(id: String) = artifacts.delete(id)
+
+    private val _busy = MutableStateFlow(false)
+
+    /** True while files are being copied in, so the screen can say something is happening. */
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    fun ingest(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _busy.value = true
+            try {
+                // Every file gets its own record either way; a bad one never cancels the batch.
+                ingestor.ingestAll(context, uris)
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+}

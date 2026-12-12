@@ -1,0 +1,384 @@
+package dev.musaed.app
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.util.Log
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.espresso.Espresso
+import androidx.test.espresso.IdlingPolicies
+import dev.musaed.app.data.ApiKey
+import dev.musaed.app.data.AppSettings
+import dev.musaed.app.data.Provider
+import java.io.File
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+
+/**
+ * Base for the instrumented UI tests: every test starts from an empty app, launches the real
+ * MainActivity, and drives it through Compose semantics only, the same way a finger does.
+ */
+abstract class AppUiTest {
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    protected lateinit var scenario: ActivityScenario<MainActivity>
+
+    protected val app: Application
+        get() = ApplicationProvider.getApplicationContext()
+
+    @Before
+    fun launchApp() {
+        // A screen that never settles should fail in half a minute with Espresso's own words,
+        // not sit until the five minute per-test ceiling and take the next tests down with it.
+        IdlingPolicies.setMasterPolicyTimeout(30, TimeUnit.SECONDS)
+        IdlingPolicies.setIdlingResourceTimeout(30, TimeUnit.SECONDS)
+        Graph.init(app)
+        resetAppState()
+        onBeforeLaunch()
+        scenario = ActivityScenario.launch(
+            android.content.Intent(app, MainActivity::class.java).apply {
+                startRoute?.let { putExtra(TestEntryPoint.EXTRA_START_ROUTE, it) }
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        if (manualClock) {
+            compose.mainClock.autoAdvance = false
+            compose.mainClock.advanceTimeBy(1_000)
+        }
+        compose.waitForIdle()
+    }
+
+    @After
+    fun closeApp() {
+        if (::scenario.isInitialized) scenario.close()
+    }
+
+    /**
+     * Screens that open a bottom sheet (settings, connectors, the account sheet) can leave
+     * Espresso waiting for an idle that never arrives. Those tests drive the Compose clock by
+     * hand for their whole run: with autoAdvance off, waiting for idle returns immediately and
+     * the test decides when time moves.
+     */
+    protected open val manualClock: Boolean get() = false
+
+    /**
+     * Debug builds can start on a route, so a test of a screen does not have to walk through the
+     * account sheet first. The release build has no such entry point.
+     */
+    protected open val startRoute: String? get() = null
+
+    protected fun settle() {
+        if (manualClock) {
+            compose.mainClock.advanceTimeBy(800)
+        } else {
+            compose.waitForIdle()
+        }
+    }
+
+    /** Seed settings or stores here; it runs before the activity is created. */
+    protected open fun onBeforeLaunch() {}
+
+    /** Whatever the previous test wrote to disk is gone before this one starts. */
+    private fun resetAppState() {
+        Graph.settings.update { AppSettings() }
+        Graph.projects.projects.value.map { it.id }.forEach { Graph.projects.remove(it) }
+        Graph.addOns.addOns.value.map { it.id }.forEach { Graph.addOns.remove(it) }
+        Graph.extensions.records.value.map { it.id }.forEach { Graph.extensions.uninstall(it) }
+        Graph.artifacts.artifacts.value.map { it.id }.forEach { Graph.artifacts.delete(it) }
+        Graph.chat.conversations.value.map { it.id }.forEach { Graph.chat.deleteChat(it) }
+        Graph.skills.all().forEach { Graph.skills.setEnabled(it, true) }
+        Graph.fileRecords.all().map { it.id }.forEach { Graph.fileRecords.delete(it) }
+    }
+
+    protected fun skipOnboarding() {
+        Graph.settings.update { it.copy(onboardingDone = true) }
+    }
+
+    protected fun seedKey(
+        label: String = "مفتاح تجريبي",
+        baseUrl: String = "https://api.openai.com/v1",
+        model: String = "gpt-4o-mini",
+        apiKey: String = "sk-test-key",
+        provider: Provider = Provider.OPENAI
+    ): ApiKey {
+        val key = ApiKey(label = label, baseUrl = baseUrl, model = model, apiKey = apiKey, provider = provider)
+        Graph.settings.upsertKey(key)
+        return key
+    }
+
+    // ---- finders -------------------------------------------------------------------------
+
+    protected fun hasText(text: String): Boolean =
+        compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+
+    protected fun hasDesc(desc: String): Boolean =
+        compose.onAllNodesWithContentDescription(desc, substring = true).fetchSemanticsNodes().isNotEmpty()
+
+    /**
+     * Scrolls the first scrollable that can reach this text, so a LazyColumn item that has not
+     * been composed yet is still found. Returns true when the text is on screen afterwards.
+     */
+    protected fun scrollToText(text: String): Boolean {
+        if (hasText(text)) return true
+        var reached = false
+        val scrollables = compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().size
+        for (index in 0 until scrollables) {
+            if (reached) break
+            reached = runCatching {
+                compose.onAllNodes(hasScrollAction())[index]
+                    .performScrollToNode(hasText(text, substring = true))
+                true
+            }.getOrDefault(false)
+        }
+        compose.waitForIdle()
+        return reached && hasText(text)
+    }
+
+    /** True when a node's whole text equals this, not merely contains it. */
+    protected fun hasExactText(text: String): Boolean =
+        compose.onAllNodesWithText(text, substring = false).fetchSemanticsNodes().isNotEmpty()
+
+    /**
+     * Scrolls until a node whose whole text equals this is composed. scrollToText matches
+     * substrings, so on the review screen "تثبيت" matches the section title "الفحص قبل التثبيت"
+     * and returns without scrolling, leaving the install button at the end of the LazyColumn
+     * never composed and therefore untappable.
+     *
+     * It scrolls with the scrollable's own ScrollBy action rather than performScrollToNode: that
+     * helper animates and waits for the scroll to settle, and this test drives the clock by hand,
+     * so the animation never advances and the call never returns. ScrollBy is a synchronous jump.
+     */
+    protected fun scrollToExactText(text: String, maxSteps: Int = 14): Boolean {
+        if (hasExactText(text)) return true
+        val scrollables = compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().size
+        for (index in 0 until scrollables) {
+            repeat(maxSteps) {
+                if (hasExactText(text)) return true
+                runCatching {
+                    compose.onAllNodes(hasScrollAction())[index].performSemanticsAction(
+                        SemanticsActions.ScrollBy
+                    ) { it(0f, 1_000f) }
+                }
+                if (manualClock) compose.mainClock.advanceTimeBy(150)
+                compose.waitForIdle()
+            }
+            if (hasExactText(text)) return true
+        }
+        return hasExactText(text)
+    }
+
+    protected fun waitForText(text: String, timeoutMs: Long = 15_000) {
+        if (hasText(text)) return
+        // Wait first, because most text arrives without scrolling; only then look further down.
+        val quick = minOf(timeoutMs, 6_000L)
+        val quickDeadline = System.currentTimeMillis() + quick
+        while (System.currentTimeMillis() < quickDeadline) {
+            if (manualClock) compose.mainClock.advanceTimeBy(100)
+            if (hasText(text)) return
+            Thread.sleep(100)
+        }
+        if (scrollToText(text)) return
+        val deadline = System.currentTimeMillis() + (timeoutMs - quick)
+        while (System.currentTimeMillis() < deadline) {
+            if (manualClock) compose.mainClock.advanceTimeBy(100)
+            if (hasText(text)) return
+            Thread.sleep(150)
+        }
+        throw AssertionError("text never appeared: $text")
+    }
+
+    protected fun waitForDesc(desc: String, timeoutMs: Long = 15_000) {
+        awaitTrue(timeoutMs) { hasDesc(desc) }
+    }
+
+    protected fun waitGone(text: String, timeoutMs: Long = 15_000) {
+        awaitTrue(timeoutMs) { !hasText(text) }
+    }
+
+    /**
+     * Waits for a condition on the semantics tree. When the test drives the clock itself, the
+     * frames only happen if the wait moves time forward, so it does; compose.waitUntil would sit
+     * on a screen that never composes again.
+     */
+    protected fun awaitTrue(timeoutMs: Long, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (manualClock) compose.mainClock.advanceTimeBy(100)
+            if (condition()) return
+            Thread.sleep(100)
+        }
+        throw AssertionError("condition never held within ${timeoutMs}ms")
+    }
+
+    /** Tap the first node showing this text, scrolling to it first when it is off screen. */
+    protected fun tap(text: String) {
+        waitForText(text)
+        val node = compose.onAllNodesWithText(text, substring = true).onFirst()
+        runCatching { node.performScrollTo() }
+        node.performClick()
+        settle()
+    }
+
+    /** Tap a node whose whole text equals this, not a longer label that contains it. */
+    protected fun tapExact(text: String) {
+        awaitTrue(15_000) {
+            compose.onAllNodesWithText(text, substring = false).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithText(text, substring = false).onFirst().performClick()
+        settle()
+    }
+
+    protected fun tapDesc(desc: String) {
+        waitForDesc(desc)
+        val node = compose.onAllNodesWithContentDescription(desc, substring = true).onFirst()
+        runCatching { node.performScrollTo() }
+        node.performClick()
+        settle()
+    }
+
+    /**
+     * Tap the node whose whole content description equals this. Substring matching is wrong as soon
+     * as a second control carries the same word: the composer's attach button is "مرفق" and each
+     * attachment chip's remove button is "شيل المرفق", so tapDesc("مرفق") tapped the chip and took
+     * the attachment back off instead of opening the picker for the next one.
+     */
+    protected fun tapDescExact(desc: String) {
+        awaitTrue(15_000) {
+            compose.onAllNodesWithContentDescription(desc, substring = false).fetchSemanticsNodes().isNotEmpty()
+        }
+        val node = compose.onAllNodesWithContentDescription(desc, substring = false).onFirst()
+        runCatching { node.performScrollTo() }
+        node.performClick()
+        settle()
+    }
+
+    /** Text fields in visual order; index 0 is the first field on screen. */
+    protected fun typeIntoField(index: Int, value: String) {
+        val fields = compose.onAllNodes(hasSetTextAction())
+        val node = fields[index]
+        runCatching { node.performScrollTo() }
+        node.performTextClearance()
+        node.performTextInput(value)
+        compose.waitForIdle()
+    }
+
+    /** A field inside the dialog that is currently open, in visual order. */
+    protected fun dialogField(index: Int) =
+        compose.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))[index]
+
+    protected fun typeIntoDialogField(index: Int, value: String) {
+        val node = dialogField(index)
+        node.performTextClearance()
+        node.performTextInput(value)
+        settle()
+    }
+
+    protected fun fieldCount(): Int = compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size
+
+    protected fun tapField(index: Int) {
+        compose.onAllNodes(hasSetTextAction())[index].performClick()
+        compose.waitForIdle()
+    }
+
+    protected fun back() {
+        Espresso.pressBack()
+        settle()
+    }
+
+    // ---- pictures ------------------------------------------------------------------------
+
+    /**
+     * Saves a PNG of what is on screen to the device. A sheet or a dialog is a window of its own,
+     * so "the root" is ambiguous while one is open: the picture is of the topmost root, which is
+     * what a person is looking at.
+     */
+    protected fun shoot(name: String) {
+        // A test on the manual clock must not wait for an idle: the live app keeps working in the
+        // background, so waitForIdle never returns and the picture that was meant to cost nothing
+        // hangs the run - which is exactly how a live run died after the install, with the last
+        // step logged as "installed" and nothing after it.
+        if (manualClock) compose.mainClock.advanceTimeBy(500) else compose.waitForIdle()
+        // And a picture must never fail the test that took it. There is no Compose root when the
+        // activity has been closed or a system window is in front, and that threw "No compose
+        // hierarchies found in the app" out of a live run whose real work was already done.
+        runCatching {
+            val roots = compose.onAllNodes(isRoot())
+            val target = if (roots.fetchSemanticsNodes().size > 1) roots.onLast() else compose.onRoot()
+            val bitmap = target.captureToImage().asAndroidBitmap()
+            // Internal, not external: on API 30 run-as cannot read the app's external files, so
+            // every run uploaded an empty screenshots folder while the pictures sat on the device.
+            val dir = File(app.filesDir, "screenshots").apply { mkdirs() }
+            File(dir, "$name.png").outputStream().use {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 90, it)
+            }
+        }.onFailure { Log.i("MusaedShots", "no picture $name: ${it.message?.take(120)}") }
+    }
+
+    // ---- navigation ----------------------------------------------------------------------
+
+    /**
+     * Sheet and drawer animations can keep Espresso from ever seeing an idle device, which turns
+     * a normal interaction into a 300 second timeout. Around those navigations the Compose clock
+     * is driven by hand instead of waiting for an idle that never comes.
+     */
+    protected fun <T> withManualClock(block: () -> T): T {
+        compose.mainClock.autoAdvance = false
+        return try {
+            block()
+        } finally {
+            compose.mainClock.advanceTimeBy(1_000)
+            // Restore what the test asked for: a test running on the manual clock must not have
+            // auto-advance switched back on underneath it, or a pending animation keeps the main
+            // thread busy and Espresso.onIdle never returns.
+            compose.mainClock.autoAdvance = !manualClock
+        }
+    }
+
+    protected fun openDrawer() = withManualClock { tapDesc("القائمة") }
+
+    protected fun drawer(label: String) = withManualClock {
+        tapDesc("القائمة")
+        tap(label)
+    }
+
+    /** Settings is reached the way a person reaches it: drawer, account row, then الإعدادات. */
+    protected fun openSettings() = withManualClock {
+        tapDesc("القائمة")
+        tap("على الجهاز")
+        tap("الإعدادات")
+        waitForText("المفاتيح والموديل")
+    }
+
+    protected fun openConnectorsFromSettings() = withManualClock {
+        tapDesc("القائمة")
+        tap("على الجهاز")
+        tap("الإعدادات")
+        tap("الكونكتورز")
+        waitForText("ضيف كونكتور")
+    }
+}
