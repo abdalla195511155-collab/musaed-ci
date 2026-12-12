@@ -66,6 +66,15 @@ adb shell settings put global transition_animation_scale 0 || true
 adb shell settings put global animator_animation_scale 0 || true
 echo "animation scales: $(adb shell settings get global window_animation_scale | tr -d '\r') $(adb shell settings get global transition_animation_scale | tr -d '\r') $(adb shell settings get global animator_animation_scale | tr -d '\r')"
 
+# The app is deliberately left installed after a run so its files can be pulled, and the AVD is
+# cached, so a run can restore an emulator still carrying a build signed by a different runner's
+# debug key. The install then dies with INSTALL_FAILED_UPDATE_INCOMPATIBLE and not one test runs,
+# which reads like a suite failure and is not one. Remove the stale copy first, and say so.
+if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -qx "package:dev.musaed.app"; then
+  adb uninstall dev.musaed.app >/dev/null 2>&1 && echo "removed the copy left by an earlier run"
+fi
+adb uninstall dev.musaed.app.test >/dev/null 2>&1 || true
+
 # Install once, compile the dex on the device, then run: the same APK, already ahead of ART.
 ./gradlew installDebug installDebugAndroidTest --no-daemon --offline >/dev/null 2>&1 || \
   ./gradlew installDebug installDebugAndroidTest --no-daemon
@@ -74,18 +83,9 @@ adb shell cmd package compile -m speed -f dev.musaed.app.test || true
 
 # A workbook in the device's Downloads, so the live test can attach a real file through the
 # system picker instead of pretending one is already there.
-# The names the files keep in the repository are descriptive, but the picker's rows are one line
-# and this screen ellipsises a long name, so a test that looks for the name cannot find it. They are
-# pushed under short names the picker always shows in full; the contents, and therefore what the
-# app reads, are unchanged.
-for pair in gl-september-2026.xlsx:gl.xlsx statement-september-2026.pdf:sep.pdf statement-august-september-2026.pdf:aug.pdf; do
-  src="app/src/androidTest/assets/${pair%%:*}"
-  dst="${pair##*:}"
-  adb push "$src" "/sdcard/Download/$dst" >/dev/null 2>&1 || true
-  adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
-    -d "file:///sdcard/Download/$dst" >/dev/null 2>&1 || true
-done
-echo "staged in Downloads: $(adb shell ls /sdcard/Download | tr -d '\r' | tr '\n' ' ')"
+# Nothing is staged into Downloads here any more. What used to be pushed was the account holder's
+# own workbook; this repository is public, so no real document belongs in it. The live
+# reconciliation path, on generated fixtures of the same shape, lives on its own branch.
 
 # The live test's arguments live in their own array: the class filter below replaces SELECTION
 # wholesale, and the first version of this silently dropped the key whenever a class was chosen.
@@ -95,9 +95,6 @@ if [ -n "${MUSAED_API_KEY:-}" ]; then
   LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedApiKey="${MUSAED_API_KEY}")
   if [ -n "${MUSAED_BASE_URL:-}" ]; then
     LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedBaseUrl="${MUSAED_BASE_URL}")
-  fi
-  if [ -n "${MUSAED_GITHUB_TOKEN:-}" ]; then
-    LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedGithubToken="${MUSAED_GITHUB_TOKEN}")
   fi
   if [ -n "${MUSAED_MODEL:-}" ]; then
     LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedModel="${MUSAED_MODEL}")
@@ -142,18 +139,16 @@ fi
 # Pictures of what the tests saw, when this shard ran the tour, and whatever the live turn wrote.
 # Say what came back: a pull that quietly failed left a failed tour and a failed live run with no
 # picture at all, and a picture is worth most exactly then.
-# On API 30 the shell cannot read another app's external files directory ("Permission denied"),
-# so the files are streamed out as the app's own uid with run-as and untarred here. That is the
-# only path that works for both the tour's pictures and the live turn's workbook.
-adb exec-out run-as dev.musaed.app tar -cf - \
-  -C /data/data/dev.musaed.app/files screenshots exports \
-  > device-files.tar 2>/dev/null || true
-tar -xf device-files.tar 2>/dev/null || true
+# On API 30 the shell cannot read another app's external files ("Permission denied"), so a plain
+# adb pull came back empty on every run that did write the file. run-as reads them as the app.
 for dir in screenshots exports; do
+  mkdir -p "./$dir"
+  adb exec-out run-as dev.musaed.app tar -cf - -C "/sdcard/Android/data/dev.musaed.app/files" "$dir" 2>/dev/null \
+    | tar -xf - -C . 2>/dev/null || true
   echo "$dir: $(find "./$dir" -type f 2>/dev/null | wc -l) file(s)"
 done
 # Whatever the test framework itself photographed, on a failed test.
 adb pull /sdcard/Android/media/dev.musaed.app/additional_test_output ./additional_test_output 2>&1 | tail -2 || true
-echo "additional_test_output: $(find ./additional_test_output 2>/dev/null | wc -l) file(s)"
+echo "additional_test_output: $(find ./additional_test_output -type f 2>/dev/null | wc -l) file(s)"
 
 exit "$STATUS"
