@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# One Gradle invocation for this shard of the instrumented suite. Selection is by package, so a
+# class added tomorrow runs without anyone updating a list. ART's dex2oat stall on a cold AVD is
+# what made unrelated tests sit until the per-test ceiling, so the app is compiled on the device
+# before the suite starts.
+set -uo pipefail
+
+SHARD_INDEX=${SHARD_INDEX:-0}
+NUM_SHARDS=${NUM_SHARDS:-1}
+
+adb wait-for-device
+# boot_completed is not readiness: on a restored snapshot it says 1 while the framework services
+# are still coming up, and the next adb call dies on "No service published for: input". Wait for
+# the services the suite actually uses, and say plainly if they never arrive.
+READY=0
+for _ in $(seq 1 120); do
+  BOOTED="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+  INPUT="$(adb shell service check input 2>/dev/null | tr -d '\r')"
+  PKG="$(adb shell service check package 2>/dev/null | tr -d '\r')"
+  case "$INPUT$PKG" in
+    *"not found"*) ;;
+    *)
+      if [ "$BOOTED" = "1" ]; then READY=1; break; fi
+      ;;
+  esac
+  sleep 2
+done
+if [ "$READY" != "1" ]; then
+  echo "::error::The emulator never became ready (boot_completed=$BOOTED, input=$INPUT, package=$PKG)"
+  exit 1
+fi
+echo "emulator ready: $(adb shell service check input | tr -d '\r')"
+adb devices
+
+# A cold-booted AVD sometimes comes up with its network service down ("qemud:network: Invalid
+# argument" in logcat), so bring the radios up and prove connectivity before the suite runs. ICMP
+# is blocked for a non-rooted shell on this image, so ping is only half the answer: a TCP connect
+# is what a test that reaches a real host actually needs.
+adb shell svc wifi enable >/dev/null 2>&1 || true
+adb shell svc data enable >/dev/null 2>&1 || true
+PING=down; TCP=down
+for _ in $(seq 1 15); do
+  adb shell ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 && PING=up
+  adb shell 'toybox nc -w 3 github.com 443 </dev/null >/dev/null 2>&1' && TCP=up
+  [ "$PING$TCP" = "upup" ] && break
+  sleep 2
+done
+echo "network: ping=$PING tcp443=$TCP"
+if [ "${TCP:-down}" != "up" ]; then
+  echo "::warning::The emulator has no network; any test that reaches a real host will fail."
+fi
+
+# The soft keyboard is a separate process with its own window animations, and on this emulator it
+# is what keeps Compose from ever reporting idle after a text field takes focus: the logcat of a
+# hung test shows the IME starting input at the same second the test stopped making progress.
+# Compose injects text straight into the field, so the keyboard is not needed by any test.
+adb shell ime list -s 2>/dev/null | tr -d '\r' | while read -r ime; do
+  [ -n "$ime" ] && adb shell ime disable "$ime" >/dev/null 2>&1 || true
+done
+echo "ime disabled: $(adb shell settings get secure default_input_method | tr -d '\r')"
+
+# A ModalBottomSheet that never settles under Espresso's idle check is usually the system
+# animation scales. Set all three and prove they took: a fresh AVD sometimes resets them.
+adb shell settings put global window_animation_scale 0 || true
+adb shell settings put global transition_animation_scale 0 || true
+adb shell settings put global animator_animation_scale 0 || true
+echo "animation scales: $(adb shell settings get global window_animation_scale | tr -d '\r') $(adb shell settings get global transition_animation_scale | tr -d '\r') $(adb shell settings get global animator_animation_scale | tr -d '\r')"
+
+# Install once, compile the dex on the device, then run: the same APK, already ahead of ART.
+./gradlew installDebug installDebugAndroidTest --no-daemon --offline >/dev/null 2>&1 || \
+  ./gradlew installDebug installDebugAndroidTest --no-daemon
+adb shell cmd package compile -m speed -f dev.musaed.app || true
+adb shell cmd package compile -m speed -f dev.musaed.app.test || true
+
+# A workbook in the device's Downloads, so the live test can attach a real file through the
+# system picker instead of pretending one is already there.
+# The names the files keep in the repository are descriptive, but the picker's rows are one line
+# and this screen ellipsises a long name, so a test that looks for the name cannot find it. They are
+# pushed under short names the picker always shows in full; the contents, and therefore what the
+# app reads, are unchanged.
+for pair in gl-september-2026.xlsx:gl.xlsx statement-september-2026.pdf:sep.pdf statement-august-september-2026.pdf:aug.pdf; do
+  src="app/src/androidTest/assets/${pair%%:*}"
+  dst="${pair##*:}"
+  adb push "$src" "/sdcard/Download/$dst" >/dev/null 2>&1 || true
+  adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+    -d "file:///sdcard/Download/$dst" >/dev/null 2>&1 || true
+done
+echo "staged in Downloads: $(adb shell ls /sdcard/Download | tr -d '\r' | tr '\n' ' ')"
+
+# The live test's arguments live in their own array: the class filter below replaces SELECTION
+# wholesale, and the first version of this silently dropped the key whenever a class was chosen.
+LIVE_ARGS=()
+if [ -n "${MUSAED_API_KEY:-}" ]; then
+  echo "a live key was supplied: the reconciliation test will run, not skip"
+  LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedApiKey="${MUSAED_API_KEY}")
+  if [ -n "${MUSAED_BASE_URL:-}" ]; then
+    LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedBaseUrl="${MUSAED_BASE_URL}")
+  fi
+  if [ -n "${MUSAED_GITHUB_TOKEN:-}" ]; then
+    LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedGithubToken="${MUSAED_GITHUB_TOKEN}")
+  fi
+  if [ -n "${MUSAED_MODEL:-}" ]; then
+    LIVE_ARGS+=(-Pandroid.testInstrumentationRunnerArguments.musaedModel="${MUSAED_MODEL}")
+  fi
+else
+  echo "no live key supplied: the reconciliation test will skip"
+fi
+
+SELECTION=(-Pandroid.testInstrumentationRunnerArguments.package=dev.musaed.app)
+if [ -n "${TEST_CLASS:-}" ]; then
+  # A dispatched run can narrow to one class; the package selection stays the default so an
+  # ordinary run still picks up every class.
+  SELECTION=(-Pandroid.testInstrumentationRunnerArguments.class="${TEST_CLASS}")
+fi
+
+ARGS=(connectedDebugAndroidTest --no-daemon --stacktrace
+  "${SELECTION[@]}"
+  "${LIVE_ARGS[@]}"
+  # Leave the app installed after the run. Gradle uninstalls it when the tests finish, and
+  # uninstalling deletes the app's external files: the tour's pictures and the live turn's
+  # workbook were written to the device, then wiped a second later, so the pull below found an
+  # empty directory every time and no failed run ever came with a picture.
+  -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
+  -Pandroid.testInstrumentationRunnerArguments.timeout_msec=${TEST_TIMEOUT_MSEC:-300000}
+  -Pandroid.testInstrumentationRunnerArguments.numShards=${NUM_SHARDS}
+  -Pandroid.testInstrumentationRunnerArguments.shardIndex=${SHARD_INDEX})
+
+LOG=$(mktemp)
+./gradlew "${ARGS[@]}" --offline 2>&1 | tee "$LOG"
+STATUS=${PIPESTATUS[0]}
+
+if [ "$STATUS" -ne 0 ] && grep -qiE "offline mode|No cached version|could not resolve|was not found in any of the following sources" "$LOG"; then
+  echo "::warning::The offline run needed something that was not cached; running online once"
+  bash .github/scripts/gradle-retry.sh ./gradlew "${ARGS[@]}"
+  STATUS=$?
+fi
+
+if [ "$STATUS" -ne 0 ] && grep -qE "429 Too Many Requests|Could not GET" "$LOG"; then
+  echo "::error::The suite failed while downloading dependencies, not in a test."
+fi
+
+# Pictures of what the tests saw, when this shard ran the tour, and whatever the live turn wrote.
+# Say what came back: a pull that quietly failed left a failed tour and a failed live run with no
+# picture at all, and a picture is worth most exactly then.
+# On API 30 the shell cannot read another app's external files directory ("Permission denied"),
+# so the files are streamed out as the app's own uid with run-as and untarred here. That is the
+# only path that works for both the tour's pictures and the live turn's workbook.
+adb exec-out run-as dev.musaed.app tar -cf - \
+  -C /data/data/dev.musaed.app/files screenshots exports \
+  > device-files.tar 2>/dev/null || true
+tar -xf device-files.tar 2>/dev/null || true
+for dir in screenshots exports; do
+  echo "$dir: $(find "./$dir" -type f 2>/dev/null | wc -l) file(s)"
+done
+# Whatever the test framework itself photographed, on a failed test.
+adb pull /sdcard/Android/media/dev.musaed.app/additional_test_output ./additional_test_output 2>&1 | tail -2 || true
+echo "additional_test_output: $(find ./additional_test_output 2>/dev/null | wc -l) file(s)"
+
+exit "$STATUS"

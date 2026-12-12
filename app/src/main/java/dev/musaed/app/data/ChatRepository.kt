@@ -1,0 +1,1164 @@
+package dev.musaed.app.data
+
+import android.content.Context
+import dev.musaed.app.data.composer.ConversationSkill
+import dev.musaed.app.data.composer.SelectedSkill
+import dev.musaed.app.data.composer.SkillInPlay
+import dev.musaed.app.data.composer.SkillResolution
+import dev.musaed.app.data.composer.SkillSelection
+import dev.musaed.app.data.extensions.ExtensionGateway
+import dev.musaed.app.data.extensions.ExtensionSkills
+import dev.musaed.app.data.python.CodeRunner
+import dev.musaed.app.data.python.PythonRuntime
+import dev.musaed.app.data.python.PythonTool
+import dev.musaed.app.data.reconcile.ReconcileTool
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import java.io.File
+
+/** What the chat screen shows above the composer. */
+sealed interface ChatStatus {
+    data object Idle : ChatStatus
+    data class Thinking(val keyLabel: String) : ChatStatus
+    data class Switching(val from: String, val to: String, val reason: String) : ChatStatus
+    data class RunningTool(val name: String) : ChatStatus
+    data class Failed(val message: String) : ChatStatus
+    data object NoKeys : ChatStatus
+}
+
+/**
+ * Owns conversations and the key failover loop.
+ *
+ * Failover rules:
+ *  - The key picked in the composer is tried first, then the rest in the order set in Settings.
+ *  - A key that fails before producing any text is skipped for the next one, and the switch is
+ *    written into the transcript so it is visible.
+ *  - If a key fails after partial text, the partial answer is kept and the error is shown.
+ *  - Non-retryable failures (HTTP 400, bad request) stop the loop.
+ */
+class ChatRepository(
+    context: Context,
+    private val client: OpenAiClient,
+    private val settings: SettingsStore,
+    private val skills: SkillsRepository,
+    private val addOns: AddOnStore,
+    private val mcp: McpRuntime,
+    private val projects: ProjectStore,
+    private val audit: AuditStore,
+    /** Installed components whose declared tools the model may call. Empty when none. */
+    private val gateway: ExtensionGateway = ExtensionGateway(),
+    /** Skills an imported Claude plugin brought; read from the installed copy on disk. */
+    private val pluginSkills: ExtensionSkills = ExtensionSkills(),
+    /** Where a file the model writes lands, so it shows up in the Files screen. */
+    private val artifacts: ArtifactStore = ArtifactStore(context),
+    /** The files the user brought in, which is where reconcile_files reads its two sides from. */
+    private val fileRecords: FileRecordStore = FileRecordStore(context),
+    /** How many times the model may be asked in one turn before it is asked to wrap up. */
+    private val maxToolRounds: Int = MAX_TOOL_ROUNDS,
+    /** How long a turn may run before it is asked to wrap up. Not a kill switch: see [send]. */
+    private val turnBudgetMs: Long = TURN_BUDGET_MS,
+    /** The clock the budget is measured on, so a test can compress three minutes into a millisecond. */
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** The Python behind run_python. A test passes a fake so no interpreter is needed. */
+    private val codeRunner: CodeRunner = PythonRuntime(context),
+    /** How long a connector gets to list its tools before the turn goes on without them. */
+    private val toolLookupTimeoutMs: Long = TOOL_LOOKUP_TIMEOUT_MS
+) {
+    private val appContext = context.applicationContext
+    private val storeFile = File(appContext.filesDir, "conversations.json")
+
+    /** One writer thread for the transcript file, so writes land in the order they were taken. */
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "musaed-transcripts").apply { isDaemon = true }
+    }
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private val _conversations = MutableStateFlow<List<Conversation>>(emptyList())
+    val conversations: StateFlow<List<Conversation>> = _conversations.asStateFlow()
+
+    private val _currentId = MutableStateFlow("")
+    val currentId: StateFlow<String> = _currentId.asStateFlow()
+
+    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    private val _status = MutableStateFlow<ChatStatus>(ChatStatus.Idle)
+    val status: StateFlow<ChatStatus> = _status.asStateFlow()
+
+    private val _approval = MutableStateFlow<ToolApproval?>(null)
+    val approval: StateFlow<ToolApproval?> = _approval.asStateFlow()
+    private var approvalGate: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+
+    /**
+     * The steps of the turn in flight, or the settled list of the last one.
+     *
+     * The chat draws this as the progress panel: what the model said it was going to do, then one
+     * row per tool the turn actually ran, with the first line of what each one answered. It is state
+     * rather than a transcript entry because it is replaced as the turn moves, not appended to.
+     */
+    private val _progress = MutableStateFlow(TurnProgress())
+    val progress: StateFlow<TurnProgress> = _progress.asStateFlow()
+
+    /** The skill in play for the open conversation, mirrored from the conversation it is stored on. */
+    private val _selected = MutableStateFlow<SelectedSkill?>(null)
+    val selectedSkill: StateFlow<SelectedSkill?> = _selected.asStateFlow()
+
+    /**
+     * Text the composer should put at the cursor, as a one-shot request.
+     *
+     * Picking a skill happens on another screen, so the request has to outlive the chat screen
+     * being off the back stack: it is state, and the composer clears it once it has been inserted.
+     */
+    private val _composerInsertion = MutableStateFlow<String?>(null)
+    val composerInsertion: StateFlow<String?> = _composerInsertion.asStateFlow()
+
+    private val _damaged = MutableStateFlow<DamageReport?>(null)
+
+    /**
+     * Set when conversations.json could not be read. The chat screen says so rather than opening on
+     * an empty transcript that reads as "all your chats are gone".
+     */
+    val damaged: StateFlow<DamageReport?> = _damaged.asStateFlow()
+
+    fun dismissDamage() {
+        _damaged.value = null
+    }
+
+    init {
+        load()
+    }
+
+    // ---------------------------------------------------------------- conversations
+
+    private fun load() {
+        val saved = when (val stored = JsonFile.load(storeFile)) {
+            is StoredText.Ok -> runCatching {
+                json.decodeFromString(ListSerializer(Conversation.serializer()), stored.text)
+            }.getOrElse {
+                _damaged.value = DamagedData.report("المحادثات", storeFile)
+                emptyList()
+            }
+            is StoredText.Damaged -> {
+                _damaged.value = DamagedData.report("المحادثات", storeFile)
+                emptyList()
+            }
+            StoredText.Missing -> emptyList()
+        }
+
+        if (saved.isEmpty()) {
+            val fresh = Conversation()
+            _conversations.value = listOf(fresh)
+            _currentId.value = fresh.id
+            _messages.value = emptyList()
+        } else {
+            _conversations.value = saved.sortedByDescending { it.updatedAt }
+            val newest = saved.maxByOrNull { it.updatedAt } ?: saved.first()
+            _currentId.value = newest.id
+            _messages.value = newest.messages
+        }
+        _selected.value = ConversationSkill.of(_conversations.value, _currentId.value)
+        persist()
+    }
+
+    fun newChat(projectId: String? = null) {
+        stop()
+        val current = _conversations.value.firstOrNull { it.id == _currentId.value }
+        if (current != null && current.messages.isEmpty() && current.projectId == projectId) {
+            _messages.value = emptyList()
+            _status.value = ChatStatus.Idle
+            return
+        }
+        val fresh = Conversation(projectId = projectId)
+        _conversations.value = listOf(fresh) + _conversations.value
+        _currentId.value = fresh.id
+        _messages.value = emptyList()
+        _selected.value = null
+        _status.value = ChatStatus.Idle
+        persist()
+    }
+
+    fun openChat(id: String) {
+        if (id == _currentId.value) return
+        stop()
+        val target = _conversations.value.firstOrNull { it.id == id } ?: return
+        _currentId.value = target.id
+        _messages.value = target.messages
+        _selected.value = target.skill
+        _status.value = ChatStatus.Idle
+    }
+
+    // ---------------------------------------------------------------- the skill in play
+
+    /**
+     * Puts a skill in play for the open conversation, or clears it with null.
+     *
+     * It is stored on the conversation, so switching chats switches skills with it, and it
+     * survives a restart. The composer shows it and can clear it; nothing else may change it.
+     */
+    fun selectSkill(skill: SelectedSkill?) {
+        val id = _currentId.value
+        _conversations.value = ConversationSkill.with(_conversations.value, id, skill)
+        _selected.value = skill
+        persist()
+    }
+
+    /** Asks the composer to insert this text at the cursor. Cleared once it has been inserted. */
+    fun insertIntoComposer(text: String) {
+        _composerInsertion.value = text
+    }
+
+    fun composerInsertionConsumed() {
+        _composerInsertion.value = null
+    }
+
+    /** The body of a chosen skill, or null when the files behind it are not on the device. */
+    fun skillBody(skill: SelectedSkill): String? {
+        if (skill.id.startsWith(SkillSelection.LOCAL + ":")) {
+            val id = skill.id.removePrefix(SkillSelection.LOCAL + ":")
+            val local = skills.all().firstOrNull { it.id == id } ?: return null
+            return if (skills.isEnabled(local)) local.body else null
+        }
+        return SkillResolution.body(skill, addOns.addOns.value) { recordId, entryPath ->
+            pluginSkills.body(recordId, entryPath)
+        }
+    }
+
+    /** Every `/token` that names something installed, so a token in the text can be recognised. */
+    fun skillTokens(): Set<String> = buildSet {
+        for (skill in skills.all()) {
+            add(SkillSelection.token(skill.name))
+            add(skill.name.trim().lowercase())
+        }
+        for (addOn in addOns.addOns.value.filter { it.kind == AddOnKind.SKILL }) {
+            for (skill in addOn.skills) {
+                add(SkillSelection.token(skill.name))
+                add(skill.name.trim().lowercase())
+            }
+        }
+        for (skill in pluginSkills.names()) {
+            add(SkillSelection.token(skill.first))
+            add(skill.first.trim().lowercase())
+        }
+    }
+
+    /**
+     * Every installed skill a `/token` names, as identities: the component it belongs to and the
+     * skill inside it. More than one is a real answer when two components declare the same name,
+     * and the caller has to ask rather than take the first.
+     */
+    fun candidatesForToken(token: String): List<SelectedSkill> {
+        val found = mutableListOf<SelectedSkill>()
+        // A switched-off skill is not resolvable: `/name` on it says it is off, not that it is gone.
+        skills.all().filter { skills.isEnabled(it) }
+            .filter { SkillSelection.matches(it.name, token) }
+            .forEach { found += SelectedSkill(SkillSelection.LOCAL + ":" + it.id, it.name) }
+        addOns.addOns.value.filter { it.kind == AddOnKind.SKILL && it.enabled }.forEach { addOn ->
+            addOn.skills.filter { SkillSelection.matches(it.name, token) }.forEach { skill ->
+                found += SelectedSkill(
+                    SkillSelection.addOnSkillId(addOn.id, skill.name), skill.name, addOn.name
+                )
+            }
+        }
+        pluginSkills.enabled().forEach { record ->
+            record.skills.filter {
+                SkillSelection.matches(it.name, token) ||
+                    SkillSelection.matches(it.folder.substringAfterLast('/'), token)
+            }.forEach { skill ->
+                found += SelectedSkill(
+                    SkillSelection.pluginSkillId(record.id, skill.entryPath), skill.name, record.name
+                )
+            }
+        }
+        return found.distinctBy { it.id }
+    }
+
+    /** The single skill a `/token` names, or null when it names none or more than one. */
+    fun resolveSkillByToken(token: String): SelectedSkill? = candidatesForToken(token).singleOrNull()
+
+    private fun isKnownToken(token: String): Boolean {
+        val needle = token.trim().removePrefix("/").lowercase()
+        return needle in skillTokens()
+    }
+
+    /**
+     * Why a message cannot go out because of its skill token, or null when it can.
+     *
+     * A `/name` that matches nothing is said plainly and the message is not sent, rather than
+     * being quietly sent as if the slash were ordinary text.
+     */
+    fun skillTokenProblem(text: String): String? {
+        val token = SkillMention.find(text, skillTokens()).second ?: return null
+        // The token that names the skill he picked keeps that exact identity: a same-named skill
+        // in another add-on never quietly takes its place.
+        val picked = _selected.value
+        if (picked != null && SkillSelection.matches(picked.name, token)) return null
+        val candidates = candidatesForToken(token)
+        return when {
+            candidates.size == 1 -> null
+            candidates.isEmpty() -> if (isKnownToken(token)) {
+                "المهارة «/$token» مقفولة. فعّلها الأول من شاشة المهارات أو الإضافات."
+            } else {
+                "مفيش مهارة اسمها «/$token». اكتب / تشوف المهارات المتاحة."
+            }
+            else -> "فيه أكتر من مهارة اسمها «/$token»: " +
+                candidates.joinToString("، ") { it.componentName.ifBlank { it.name } } +
+                ". افتح الإضافات واختار المهارة اللي انت عايزها."
+        }
+    }
+
+    /** Puts a message on the status line without sending anything. */
+    fun reportStatus(message: String) {
+        _status.value = ChatStatus.Failed(message)
+    }
+
+    /** Moves the open conversation into a project, or out of one when [projectId] is null. */
+    fun setProject(projectId: String?) {
+        val id = _currentId.value
+        _conversations.value = _conversations.value.map {
+            if (it.id == id) it.copy(projectId = projectId) else it
+        }
+        persist()
+    }
+
+    fun deleteChat(id: String) {
+        stop()
+        val remaining = _conversations.value.filterNot { it.id == id }
+        if (remaining.isEmpty()) {
+            val fresh = Conversation()
+            _conversations.value = listOf(fresh)
+            _currentId.value = fresh.id
+            _messages.value = emptyList()
+        } else {
+            _conversations.value = remaining
+            if (_currentId.value == id) {
+                val next = remaining.first()
+                _currentId.value = next.id
+                _messages.value = next.messages
+            }
+        }
+        _selected.value = ConversationSkill.of(_conversations.value, _currentId.value)
+        persist()
+    }
+
+    /**
+     * Updates the visible transcript. [persist] is false while tokens stream in: writing the
+     * whole conversation to disk on every delta would hammer storage, so the file is written
+     * once when the answer settles.
+     */
+    private fun setMessages(messages: List<ChatMessage>, persist: Boolean = true) {
+        _messages.value = messages
+        val id = _currentId.value
+        val updated = _conversations.value.map { conversation ->
+            if (conversation.id != id) conversation
+            else conversation.copy(
+                messages = messages,
+                title = titleFor(messages, conversation.title),
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        _conversations.value = if (persist) updated.sortedByDescending { it.updatedAt } else updated
+        if (persist) persist()
+    }
+
+    private fun titleFor(messages: List<ChatMessage>, fallback: String): String {
+        val first = messages.firstOrNull { it.role == ChatMessage.Role.USER }?.content?.trim()
+        if (first.isNullOrBlank()) return fallback
+        return first.replace("\n", " ").take(42)
+    }
+
+    // ---------------------------------------------------------------- chat
+
+    fun stop() {
+        approvalGate?.complete(false)
+        approvalGate = null
+        _approval.value = null
+        client.cancelActive()
+        setMessages(_messages.value.map { if (it.streaming) it.copy(streaming = false) else it })
+        if (_status.value !is ChatStatus.Failed) _status.value = ChatStatus.Idle
+        settle("وقفت الدور")
+    }
+
+    suspend fun send(text: String, attachments: List<Attachment> = emptyList()) {
+        val raw = text.trim()
+        if (raw.isEmpty() && attachments.isEmpty()) return
+        if (_status.value is ChatStatus.Thinking) return
+
+        // A token that names a skill becomes the skill in play for this conversation; the token
+        // itself never reaches the model as text.
+        val (prompt, skillToken) = SkillMention.find(raw, skillTokens())
+        skillToken?.let { token ->
+            val picked = _selected.value
+            // A token that names the skill already in play leaves it exactly as picked.
+            if (picked == null || !SkillSelection.matches(picked.name, token)) {
+                resolveSkillByToken(token)?.let { selectSkill(it) }
+            }
+        }
+        // A skill and its files are the whole instruction: the body says what to do with them, so
+        // a turn with no typed words still goes out. Only a bare token with nothing attached, and
+        // a message with nothing in it at all, are refused.
+        if (prompt.isBlank() && skillToken != null && attachments.isEmpty()) return
+        if (prompt.isBlank() && attachments.isEmpty()) return
+
+        val keys = orderedKeys()
+        if (keys.isEmpty()) {
+            _status.value = ChatStatus.NoKeys
+            return
+        }
+
+        val userMessage = ChatMessage(
+            role = ChatMessage.Role.USER,
+            content = prompt.ifBlank { attachedOnlyMessage(_selected.value, attachments) },
+            attachments = attachments
+        )
+        val assistantId = java.util.UUID.randomUUID().toString()
+        setMessages(
+            _messages.value + userMessage + ChatMessage(
+                id = assistantId,
+                role = ChatMessage.Role.ASSISTANT,
+                content = "",
+                streaming = true
+            )
+        )
+
+        var systemPrompt = buildSystemPrompt(
+            userText = prompt,
+            mentionedSkill = skillToken,
+            selectedSkill = _selected.value
+        )
+        val autoFailover = settings.settings.value.autoFailover
+        // Never let a slow connector delay the first token: tools are looked up with a short cap.
+        // When the cap is hit with connectors configured, that is a fact about this turn, not an
+        // empty list: the model is told, and so is the user, instead of the turn answering as if
+        // it had looked and found nothing.
+        val lookup = runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(toolLookupTimeoutMs) { mcp.tools() }
+        }.getOrNull()
+        // A lookup that comes back with nothing while connectors are configured is the same fact
+        // as a timeout: every one of them refused or failed. The reason is in the runtime, and the
+        // turn says it instead of answering as if the user had no connectors at all.
+        val failedToAnswer = lookup != null && lookup.isEmpty() &&
+            mcp.hasServers() && !mcp.lastError.isNullOrBlank()
+        val connectorsUnavailable = (lookup == null || failedToAnswer) && mcp.hasServers()
+        val connectorTools = lookup.orEmpty().let { found ->
+            // A tool the user blocked is not offered to the model at all: it is dropped here,
+            // where the list is built, not only where the call is made.
+            ToolBridge.offered(found, settings.settings.value.toolPolicies)
+        }
+        if (connectorsUnavailable) {
+            systemPrompt += "\n\n" + TOOLS_UNAVAILABLE_RULE
+            val why = if (failedToAnswer) {
+                "الكونكتورز المفعّلة مش ردّت: ${mcp.lastError}."
+            } else {
+                "الكونكتورز المفعّلة مش ردّت في ${toolLookupTimeoutMs / 1000} ثانية."
+            }
+            setMessages(
+                _messages.value + ChatMessage(
+                    role = ChatMessage.Role.SYSTEM,
+                    content = "$why فأدواتها مش متاحة في الدور ده."
+                )
+            )
+        }
+        val tools = connectorTools +
+            ToolBridge.offered(gateway.tools(), settings.settings.value.toolPolicies) +
+            // The app's own tools are offered through the same block list as a connector's: a tool
+            // the user blocked is not offered at all, whichever side it comes from.
+            ToolBridge.offered(
+                mapOf(
+                    SkillFiles.SERVER to listOf(
+                        SkillFiles.declaration,
+                        ArtifactWriter.declaration,
+                        ReconcileTool.declaration,
+                        PlanSteps.declaration,
+                        PythonTool.declaration
+                    )
+                ),
+                settings.settings.value.toolPolicies
+            )
+
+        var lastError: String? = null
+        // Every key that failed this turn, so the final line can say which were tried and why.
+        val attempts = mutableListOf<Pair<String, String>>()
+
+        val turnStarted = clock()
+        val turnDeadline = turnStarted + turnBudgetMs
+        _progress.value = TurnProgress(running = true, startedAt = turnStarted)
+
+        try {
+            for ((index, key) in keys.withIndex()) {
+                val isLastKey = index == keys.lastIndex
+                _status.value = ChatStatus.Thinking(key.label)
+                var textFromThisKey = 0
+                var assistantForRound = assistantId
+
+                try {
+                    var round = 0
+                    // The ceiling and the budget end the tool work, not the turn. When either is
+                    // reached the model is asked once more with no tools offered, so it answers
+                    // with what it has and the run ends with a result instead of dying mid-step.
+                    var closing = false
+                    while (true) {
+                        if (!closing) {
+                            val overBudget = clock() > turnDeadline
+                            if (round >= maxToolRounds || overBudget) {
+                                closing = true
+                                noteStop(
+                                    if (overBudget) "وقفت عند وقت الدور (${turnBudgetMs / 60_000} دقيقة)"
+                                    else "وقفت عند حد $maxToolRounds جولة أدوات"
+                                )
+                            }
+                        }
+                        val toolUses = mutableListOf<StreamEvent.ToolUse>()
+                        var truncated: StreamEvent.Truncated? = null
+                        val history = _messages.value.filter {
+                            it.id != assistantForRound && it.role != ChatMessage.Role.SYSTEM
+                        }
+
+                        client.stream(key, systemPrompt, history, if (closing) emptyMap() else tools).collect { event ->
+                            when (event) {
+                                is StreamEvent.Delta -> {
+                                    textFromThisKey += event.text.length
+                                    updateMessage(assistantForRound) { current ->
+                                        current.copy(content = current.content + event.text, servedBy = key.label)
+                                    }
+                                }
+
+                                is StreamEvent.ToolUse -> toolUses += event
+                                is StreamEvent.Truncated -> truncated = event
+                                else -> Unit
+                            }
+                        }
+
+                        // The provider ran out of output tokens. Whatever came back stops mid-word or
+                        // mid-call, so the user is told the answer is short instead of being handed a
+                        // half-written file as if the model had finished.
+                        truncated?.let { cut ->
+                            val notice = cut.toolName?.let { name ->
+                                "الرد اتقطع في نص أمر «$name» لأن الموديل وصل لحد أقصى طول للمخرجات، فالأمر مااتنفذش. جرّب تاني أو قسّم الطلب."
+                            } ?: "الرد اتقطع لأن الموديل وصل لحد أقصى طول للمخرجات، فاللي فوق ناقص."
+                            if (toolUses.isEmpty() || closing) {
+                                updateMessage(assistantForRound) { it.copy(streaming = false, error = notice) }
+                                _status.value = ChatStatus.Failed(notice)
+                                return
+                            }
+                            updateMessage(assistantForRound) { it.copy(error = notice) }
+                        }
+
+                        if (toolUses.isEmpty() || closing) {
+                            val answer = _messages.value.firstOrNull { it.id == assistantForRound }?.content.orEmpty()
+                            val promptChars = history.sumOf { it.content.length + it.toolCalls.sumOf { call -> call.argumentsJson.length } }
+                            val inTokens = (promptChars / 4.0).toInt()
+                            val outTokens = (answer.length / 4.0).toInt()
+                            val cost = key.estimateCost(inTokens, outTokens)
+                            updateMessage(assistantForRound) {
+                                it.copy(
+                                    streaming = false,
+                                    servedBy = key.label,
+                                    inputTokens = inTokens,
+                                    outputTokens = outTokens,
+                                    costUsd = cost
+                                )
+                            }
+                            settings.recordSpend(cost)
+                            settings.markKeyHealth(key.id, "ok")
+                            _status.value = ChatStatus.Idle
+                            settle()
+                            return
+                        }
+
+                        // Keep the request in the transcript so the next turn can replay it,
+                        // then run each call and append its result as a tool turn.
+                        val records = toolUses.map {
+                            ToolCallRecord(id = it.callId, name = it.name, argumentsJson = it.argumentsJson)
+                        }
+                        updateMessage(assistantForRound) {
+                            it.copy(toolCalls = it.toolCalls + records, streaming = false, servedBy = key.label)
+                        }
+
+                        toolUses.forEach { use ->
+                            _status.value = ChatStatus.RunningTool(use.name)
+                            // A row for this call is on the panel before it starts, so a step that
+                            // takes a minute is visible as a step, not as silence.
+                            val opening = if (TurnSteps.isPlanCall(use.name)) null else
+                                TurnSteps.begin(
+                                    _progress.value.steps,
+                                    TurnSteps.label(use.name, use.argumentsJson),
+                                    clock()
+                                )
+                            if (opening != null) {
+                                _progress.value = _progress.value.copy(
+                                    steps = opening.first,
+                                    toolCalls = _progress.value.toolCalls + 1
+                                )
+                            }
+                            val startedAt = System.currentTimeMillis()
+                            val result = runTool(use, tools)
+                            opening?.let { (_, step) ->
+                                _progress.value = _progress.value.copy(
+                                    steps = TurnSteps.finish(
+                                        _progress.value.steps,
+                                        step.id,
+                                        !result.isError,
+                                        result.text,
+                                        clock()
+                                    )
+                                )
+                            }
+                            val parsed = ToolBridge.parseCall(use.name, use.argumentsJson)
+                            audit.record(
+                                ToolCallEntry(
+                                    connector = parsed?.server ?: use.name.substringBefore("__"),
+                                    tool = parsed?.tool ?: use.name,
+                                    argumentsJson = use.argumentsJson.take(
+                                        if (parsed?.tool == PythonTool.TOOL) 20_000 else 4000
+                                    ),
+                                    result = result.text.take(2000),
+                                    isError = result.isError,
+                                    decision = if (result.text.contains("declined")) "deny" else "allow",
+                                    durationMs = System.currentTimeMillis() - startedAt
+                                )
+                            )
+                            setMessages(
+                                _messages.value + ChatMessage(
+                                    role = ChatMessage.Role.TOOL,
+                                    content = result.text,
+                                    toolCallId = use.callId
+                                )
+                            )
+                        }
+
+                        round += 1
+                        _progress.value = _progress.value.copy(rounds = round)
+
+                        assistantForRound = java.util.UUID.randomUUID().toString()
+                        setMessages(
+                            _messages.value + ChatMessage(
+                                id = assistantForRound,
+                                role = ChatMessage.Role.ASSISTANT,
+                                content = "",
+                                streaming = true
+                            )
+                        )
+                        _status.value = ChatStatus.Thinking(key.label)
+                    }
+                } catch (failure: KeyFailureException) {
+                    val reason = failure.message ?: "Key failed"
+                    lastError = reason
+                    attempts += key.label to reason
+                    // 401/403 mean the key itself is bad, so it is switched off until it is edited.
+                    // 402 is an empty balance, which resets on its own: the key stays on.
+                    val rejected = reason.contains("401") || reason.contains("403")
+                    // A rate limit clears on its own, so the key sits out a short cooldown
+                    // instead of being tried first and failing again on the next turn.
+                    val rateLimited = reason.contains("429") || reason.contains("Rate limited")
+                    // An exhausted key is a different thing: it answers 429 with a quota body, or
+                    // 402 with no balance, and waiting a minute does not bring the credit back. It
+                    // is parked as unhealthy and skipped until it recovers, instead of cycling
+                    // back to the front of the queue every minute.
+                    val exhausted = reason.contains("No credit left on this key") ||
+                        reason.contains("No credit on this key") ||
+                        reason.contains("insufficient_quota")
+                    val now = System.currentTimeMillis()
+                    val cooldown = when {
+                        exhausted -> now + EXHAUSTED_COOLDOWN_MS
+                        rateLimited -> now + RATE_LIMIT_COOLDOWN_MS
+                        else -> 0L
+                    }
+                    settings.markKeyHealth(
+                        key.id,
+                        when {
+                            rejected -> "rejected"
+                            exhausted -> "exhausted"
+                            else -> "limited"
+                        },
+                        reason,
+                        cooldown
+                    )
+                    if (rejected) settings.upsertKey(key.copy(enabled = false))
+                    val canFailOver = autoFailover &&
+                        failure.retryableOnAnotherKey &&
+                        !isLastKey &&
+                        textFromThisKey == 0
+
+                    if (canFailOver) {
+                        val nextKey = keys[index + 1]
+                        _status.value = ChatStatus.Switching(key.label, nextKey.label, reason)
+                        setMessages(
+                            _messages.value + ChatMessage(
+                                role = ChatMessage.Role.SYSTEM,
+                                content = "المفتاح «${key.label}» واقع، فمساعد كمّل بـ «${nextKey.label}» · " +
+                                        ErrorText.arabic(reason)
+                            )
+                        )
+                        continue
+                    }
+
+                    updateMessage(assistantForRound) { it.copy(streaming = false, error = reason) }
+                    _status.value = ChatStatus.Failed(reason)
+                    settle()
+                    return
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) {
+                        updateMessage(assistantForRound) { it.copy(streaming = false) }
+                        _status.value = ChatStatus.Idle
+                        settle()
+                        return
+                    }
+                    val message = t.message ?: t.javaClass.simpleName
+                    lastError = message
+                    updateMessage(assistantForRound) { it.copy(streaming = false, error = message) }
+                    _status.value = ChatStatus.Failed(message)
+                    settle()
+                    return
+                }
+            }
+
+            val summary = FailoverText.summary(attempts, lastError)
+            updateMessage(assistantId) {
+                it.copy(streaming = false, error = summary, servedBy = null)
+            }
+            _status.value = ChatStatus.Failed(summary)
+            settle()
+        } finally {
+            persist()
+        }
+    }
+
+    /**
+     * The words for a turn the user made by attaching files and picking a skill, without typing
+     * anything. The skill body already says what to do with them, so this only names what arrived
+     * and which skill it is for: the user should never have to write a prompt to get a skill to
+     * run on the files they just attached.
+     */
+    private fun attachedOnlyMessage(skill: SelectedSkill?, attachments: List<Attachment>): String {
+        val names = attachments.joinToString("، ") { it.name }
+        val files = if (names.isBlank()) "الملفات المرفقة" else "الملفات المرفقة: $names"
+        return if (skill != null) "شوف $files، ونفّذ مهارة «${skill.name}» عليهم." else "شوف $files."
+    }
+
+    /**
+     * Runs one tool call. When the user asked to be asked, the coroutine parks on a gate until
+     * they answer in the sheet; a decline is returned to the model as a tool error so it can
+     * explain instead of silently pretending the tool worked.
+     */
+    private suspend fun runTool(
+        use: StreamEvent.ToolUse,
+        tools: Map<String, List<McpTool>>
+    ): McpToolResult {
+        val call = ToolBridge.parseCall(use.name, use.argumentsJson)
+            ?: return McpToolResult("Unknown tool ${use.name}.", true)
+
+        val key = ToolBridge.qualified(call.server, call.tool)
+        val policy = settings.settings.value.toolPolicies[key]
+        if (policy == "block") {
+            return McpToolResult("The user blocked ${call.tool}.", true)
+        }
+        val tool = tools.entries
+            .firstOrNull { ToolBridge.normalize(it.key) == call.server }
+            ?.value?.firstOrNull { it.name == call.tool }
+        val mustAsk = settings.settings.value.confirmToolCalls &&
+            (tool == null || ToolBridge.needsApproval(tool, policy))
+
+        if (mustAsk) {
+            val gate = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            approvalGate = gate
+            _approval.value = ToolApproval(
+                id = use.callId,
+                server = call.server,
+                tool = call.tool,
+                argumentsJson = use.argumentsJson,
+                policyKey = key,
+                changeNote = if (call.tool == PythonTool.TOOL) PythonTool.CHANGE_NOTE
+                else ToolBridge.changeNote(tool),
+                code = if (call.tool == PythonTool.TOOL) ApprovalPreview.code(use.argumentsJson) else ""
+            )
+            val allowed = try {
+                kotlinx.coroutines.withTimeoutOrNull(APPROVAL_TIMEOUT_MS) { gate.await() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } finally {
+                approvalGate = null
+                _approval.value = null
+            }
+            if (allowed != true) {
+                return McpToolResult(
+                    if (allowed == null) "No answer in time, so ${call.tool} was not run."
+                    else "The user declined to run ${call.tool}.",
+                    true
+                )
+            }
+        }
+
+        // A skill's own reference file is local data, so it is read here instead of over MCP.
+        if (call.server == SkillFiles.SERVER) {
+            // The plan is the model's own task list: it is applied to the panel and answered in
+            // words, and it never reaches the network.
+            if (call.tool == PlanSteps.TOOL) {
+                val items = PlanSteps.parse(call.arguments.toString())
+                    ?: return McpToolResult(
+                        "plan_steps needs a steps array, each step with a title and a status.",
+                        true
+                    )
+                _progress.value = _progress.value.copy(
+                    steps = TurnSteps.applyPlan(_progress.value.steps, PlanSteps.toSteps(items), clock())
+                )
+                return McpToolResult(PlanSteps.report(items), false)
+            }
+            if (call.tool == ArtifactWriter.TOOL) {
+                return ArtifactWriter.run(artifacts, _currentId.value, call.arguments.toString())
+            }
+            if (call.tool == ReconcileTool.TOOL) {
+                return ReconcileTool.run(fileRecords, call.arguments.toString())
+            }
+            // Code execution runs on the phone, in the conversation's own run folder: the files
+            // are mounted, the output is capped, and what the script writes lands in Files.
+            if (call.tool == PythonTool.TOOL) {
+                return PythonTool.runOffThread(
+                    files = fileRecords,
+                    artifacts = artifacts,
+                    conversationId = _currentId.value,
+                    argumentsJson = call.arguments.toString(),
+                    runner = codeRunner,
+                    root = File(appContext.filesDir, "python")
+                )
+            }
+            return skills.readSkillFileTool(call.tool, call.arguments.toString())
+        }
+
+        return try {
+            // One dispatch point, after the approval gate: a component's tool is not a second
+            // way in, it is the same way in with a different runner behind it.
+            if (gateway.canRun(call.server)) gateway.execute(call) else mcp.execute(call)
+        } catch (e: McpException) {
+            McpToolResult(e.message ?: "Connector failed", true)
+        }
+    }
+
+    /**
+     * Sends the same question to a different enabled key and stores its answer next to the
+     * original, with a plain note about any numbers the two disagree on.
+     */
+    suspend fun verifyWithAnotherKey(originalId: String) {
+        val original = _messages.value.firstOrNull { it.id == originalId } ?: return
+        val index = _messages.value.indexOfFirst { it.id == originalId }
+        if (index <= 0) return
+        val question = _messages.value.take(index).lastOrNull { it.role == ChatMessage.Role.USER } ?: return
+
+        val used = original.servedBy
+        val candidates = settings.settings.value.enabledKeys.filter { it.label != used }
+        val key = candidates.firstOrNull() ?: run {
+            _status.value = ChatStatus.Failed("محتاج مفتاح تاني من مزوّد مختلف عشان تقدر تقارن.")
+            return
+        }
+
+        val id = java.util.UUID.randomUUID().toString()
+        setMessages(
+            _messages.value + ChatMessage(
+                id = id,
+                role = ChatMessage.Role.ASSISTANT,
+                content = "",
+                streaming = true,
+                verificationOf = originalId
+            )
+        )
+        _status.value = ChatStatus.Thinking(key.label)
+        try {
+            val history = listOf(question)
+            client.stream(
+                key,
+                buildSystemPrompt(userText = question.content, selectedSkill = _selected.value),
+                history,
+                emptyMap()
+            )
+                .collect { event ->
+                    if (event is StreamEvent.Delta) {
+                        updateMessage(id) { it.copy(content = it.content + event.text, servedBy = key.label) }
+                    }
+                }
+            val answer = _messages.value.firstOrNull { it.id == id }?.content.orEmpty()
+            updateMessage(id) {
+                it.copy(
+                    streaming = false,
+                    servedBy = key.label,
+                    crossCheckNote = CrossCheck.summary(original.content, answer)
+                )
+            }
+            settings.markKeyHealth(key.id, "ok")
+            _status.value = ChatStatus.Idle
+        } catch (e: KeyFailureException) {
+            settings.markKeyHealth(key.id, "limited", e.message.orEmpty())
+            updateMessage(id) { it.copy(streaming = false, error = e.message) }
+            _status.value = ChatStatus.Failed(e.message ?: "المفتاح التاني فشل")
+        } catch (t: Throwable) {
+            updateMessage(id) { it.copy(streaming = false, error = t.message) }
+            _status.value = ChatStatus.Failed(t.message ?: "فشل التحقق")
+        } finally {
+            persist()
+        }
+    }
+
+    /** The card's answer. "Always allow" records a policy for this connector tool only. */
+    fun resolveApproval(allow: Boolean, always: Boolean = false) {
+        if (allow && always) {
+            _approval.value?.policyKey?.let { settings.setToolPolicy(it, "allow") }
+        }
+        approvalGate?.complete(allow)
+    }
+
+    /**
+     * Builds the system prompt in two layers, the way skill systems are meant to work:
+     *  - a catalogue of every enabled skill (name + one line), always included
+     *  - full SKILL.md bodies only for the skill the user invoked with "/" and for skills
+     *    whose name appears in the message
+     * That keeps a chat with twenty installed skills from paying for twenty documents.
+     */
+    fun buildSystemPrompt(
+        userText: String = "",
+        mentionedSkill: String? = null,
+        /** Defaults to the skill in play for the open conversation, which is what a turn uses. */
+        selectedSkill: SelectedSkill? = _selected.value
+    ): String {
+        val base = settings.settings.value.systemPrompt.ifBlank { DEFAULT_SYSTEM_PROMPT }
+        // The rule is added after the base prompt and cannot be edited away from the UI.
+        val parts = mutableListOf(base, UNTRUSTED_CONTENT_RULE)
+
+        val projectId = _conversations.value.firstOrNull { it.id == _currentId.value }?.projectId
+        projects.find(projectId)?.let { project ->
+            if (project.instructions.isNotBlank()) {
+                parts += "## Project: ${project.name}\n${project.instructions}"
+            }
+        }
+
+        val catalog = buildList {
+            skills.catalog().takeIf { it.isNotBlank() }?.let { add(it) }
+            addOns.catalog().takeIf { it.isNotBlank() }?.let { add(it) }
+            pluginSkills.catalog().takeIf { it.isNotBlank() }?.let { add(it) }
+        }.joinToString("\n")
+        if (catalog.isNotBlank()) {
+            parts += "## Available skills\n$catalog\n\nInvoke one by starting your message with " +
+                "/skill-name. If a skill points at a reference file, read that one file with " +
+                "${SkillFiles.qualifiedName()}."
+        }
+
+        val lower = userText.lowercase()
+        val loaded = mutableListOf<String>()
+
+        // The token this message carried names one skill, decided before the turn started: the
+        // identity he picked when it came from the list, otherwise the single skill it matched.
+        mentionedSkill?.let { token ->
+            val picked = selectedSkill?.takeIf { SkillSelection.matches(it.name, token) }
+            val block = if (picked != null) {
+                skillBody(picked)?.let { "## Skill: ${picked.name}\n$it" }
+            } else {
+                resolveSkillBlock(token)
+            }
+            if (block != null) loaded += block
+        }
+
+        // A skill named in the text with no token: by name, across every source, as before.
+        if (lower.isNotBlank()) {
+            skills.enabledSkills().forEach { skill ->
+                if (lower.contains(skill.name.lowercase())) loaded += skill.promptBlock()
+            }
+            addOns.enabledSkillBodies().forEach { skill ->
+                if (lower.contains(skill.name.lowercase())) {
+                    loaded += "## Skill: ${skill.name}\n${skill.body}"
+                }
+            }
+            pluginSkills.bodies(lower, null).forEach { loaded += it }
+        }
+
+        val distinct = loaded.distinct()
+        if (distinct.isNotEmpty()) {
+            parts += "## Loaded skills\n" + distinct.joinToString("\n\n")
+        }
+
+        // The skill picked for the conversation applies to every turn of it. When this very
+        // message carried the token, the block above already loaded it: one copy, not two.
+        val loadedThisTurn = mentionedSkill != null && selectedSkill != null &&
+            SkillSelection.matches(selectedSkill.name, mentionedSkill)
+        if (selectedSkill != null && !loadedThisTurn) {
+            val body = skillBody(selectedSkill)
+            parts += if (SkillInPlay.available(body)) SkillInPlay.block(selectedSkill, body!!)
+            else SkillInPlay.missing(selectedSkill)
+        }
+        return parts.joinToString("\n\n")
+    }
+
+    private fun resolveSkillBlock(token: String?): String? {
+        if (token == null) return null
+        val needle = token.lowercase()
+        skills.all().filter { skills.isEnabled(it) }.firstOrNull {
+            SkillSelection.matches(it.name, needle) ||
+                it.id.substringAfterLast(':').lowercase() == needle
+        }?.let { return it.promptBlock() }
+        addOns.addOns.value.asSequence()
+            .filter { it.kind == AddOnKind.SKILL && it.enabled }
+            .flatMap { it.skills.asSequence() }
+            .firstOrNull { SkillSelection.matches(it.name, needle) }
+            ?.let { return "## Skill: ${it.name}\n${it.body}" }
+        // An imported plugin's skill is read from the installed copy, never from GitHub.
+        pluginSkills.enabled().forEach { record ->
+            record.skills.firstOrNull {
+                SkillSelection.matches(it.name, needle) ||
+                    SkillSelection.matches(it.folder.substringAfterLast('/'), needle)
+            }?.let { skill ->
+                pluginSkills.body(record.id, skill.entryPath)?.let {
+                    return "## Skill: ${skill.name}\n$it"
+                }
+            }
+        }
+        pluginSkills.resolve(token)?.let { return it }
+        return null
+    }
+
+    private fun orderedKeys(): List<ApiKey> {
+        val current = settings.settings.value
+        return KeyOrder.ordered(
+            keys = current.enabledKeys,
+            health = current.keyHealth,
+            activeId = current.activeKeyId,
+            now = System.currentTimeMillis()
+        )
+    }
+
+    private fun updateMessage(id: String, transform: (ChatMessage) -> ChatMessage) {
+        setMessages(_messages.value.map { if (it.id == id) transform(it) else it }, persist = false)
+    }
+
+    /**
+     * Says on screen, and in the panel, that the turn is being wrapped up and why.
+     *
+     * This is the visible half of the ceiling: a run that hits the round ceiling or the time budget
+     * used to end with nothing but a system line after the fact, and a run that hit the old five
+     * minute budget was cut off with an error even though every step it had taken had worked.
+     */
+    private fun noteStop(reason: String) {
+        _progress.value = _progress.value.copy(stoppedBy = reason)
+        setMessages(
+            _messages.value + ChatMessage(
+                role = ChatMessage.Role.SYSTEM,
+                content = "$reason. بطلب من الموديل يقفل باللي معاه بدل ما الدور يتقطع في النص."
+            )
+        )
+    }
+
+    /** Settles the panel: no step keeps a spinner once the turn is over. */
+    private fun settle(note: String = "") {
+        val current = _progress.value
+        if (!current.running) return
+        val now = clock()
+        val stopped = if (note.isBlank()) current.stoppedBy else note
+        val settled = current.copy(
+            running = false,
+            endedAt = now,
+            stoppedBy = stopped,
+            steps = current.steps.map { step ->
+                if (step.status == StepStatus.RUNNING) {
+                    step.copy(status = StepStatus.DONE, endedAt = now)
+                } else {
+                    step
+                }
+            }
+        )
+        _progress.value = settled.copy(summary = TurnSteps.summary(settled, now))
+    }
+
+    /**
+     * Encoding is cheap and stays on the caller's thread so the snapshot is taken now; the write
+     * itself goes to one background thread. A whole transcript is too much to touch on the main
+     * thread every time a message lands, and a single writer keeps the snapshots in order.
+     */
+    private fun persist() {
+        val text = runCatching {
+            json.encodeToString(ListSerializer(Conversation.serializer()), forDisk(_conversations.value))
+        }.getOrNull() ?: return
+        runCatching { writer.execute { JsonFile.writeAtomic(storeFile, text) } }
+    }
+
+    private companion object {
+        /**
+         * How many times the model may be asked in one turn.
+         *
+         * It was six, and a real reconciliation does not fit in six: the run this loop was measured
+         * against took twelve command executions. The number is a guard against a model that loops
+         * forever, not a guess at how much work a job needs, so it is high enough for the work and
+         * the honest end of it is visible: reaching the ceiling asks the model to close out.
+         */
+        const val MAX_TOOL_ROUNDS = 40
+
+        /**
+         * How long one turn may run. Past this the tools stop and the model is asked to wrap up.
+         *
+         * It was five minutes, which killed the turn outright: a real run of twelve steps over three
+         * minutes and change left no room for a slower provider or a bigger statement. Twenty minutes
+         * is longer than any run observed and still bounded.
+         */
+        const val TURN_BUDGET_MS = 20 * 60 * 1000L
+
+        /** How long a connector gets to list its tools before the turn goes on without them. */
+        const val TOOL_LOOKUP_TIMEOUT_MS = 8_000L
+
+        /**
+         * Said in the system prompt on the turn where the connectors did not answer, so the model
+         * cannot answer as if it had checked them.
+         */
+        const val TOOLS_UNAVAILABLE_RULE =
+            "## Connector tools unavailable\n" +
+                "The user has connectors configured, but they did not answer in time, so none of " +
+                "their tools are available in this turn. If the answer would need one, say so " +
+                "plainly instead of guessing or claiming you looked."
+
+        /** How long a 429 keeps a key out of the front of the queue. */
+        const val RATE_LIMIT_COOLDOWN_MS = 60 * 1000L
+
+        /**
+         * How long a key with no credit left is parked. Long on purpose: the credit comes back when
+         * the account is topped up, not when a minute passes, and the user can clear it by editing
+         * or re-enabling the key.
+         */
+        const val EXHAUSTED_COOLDOWN_MS = 6 * 60 * 60 * 1000L
+
+        /** An unanswered approval card expires rather than holding the turn open all night. */
+        const val APPROVAL_TIMEOUT_MS = 10 * 60 * 1000L
+    }
+}
+
+/**
+ * The transcript as it is written to disk: the same conversations with the image bytes dropped.
+ *
+ * A phone photo becomes megabytes of base64, and it stayed in the history forever, so a chat with
+ * a few pictures turned into a huge file that was re-encoded on every message and parsed on every
+ * launch. The name, size and note stay, so the transcript still shows what was attached; only the
+ * bytes go. The cost of that trade is that a picture from an earlier session cannot be re-sent or
+ * saved again, which is why the chip stops offering it.
+ */
+internal fun forDisk(conversations: List<Conversation>): List<Conversation> =
+    conversations.map { conversation ->
+        conversation.copy(
+            messages = conversation.messages.map { message ->
+                if (message.attachments.none { it.imageBase64.isNotEmpty() }) message
+                else message.copy(
+                    attachments = message.attachments.map { attachment ->
+                        if (attachment.imageBase64.isEmpty()) attachment
+                        else attachment.copy(imageBase64 = "")
+                    }
+                )
+            }
+        )
+    }
+
+/** A tool call waiting for the user's yes/no. */
+data class ToolApproval(
+    val id: String,
+    val server: String,
+    val tool: String,
+    val argumentsJson: String,
+    val policyKey: String = "",
+    /** What this call may change, in one honest line. Never a promise about the server's behaviour. */
+    val changeNote: String = "",
+    /** The code a run_python call would execute, so the card can show it before the user agrees. */
+    val code: String = ""
+)

@@ -1,0 +1,95 @@
+name: Android build and tests
+
+# workflow_dispatch builds a releasable debug APK on demand: the artifact is named with the
+# commit SHA and produced by the same job that ran the unit tests, so a build can always be
+# traced to a commit and a green test run.
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Superseding an older build of the same ref is right for the fast gate: it is cheap and
+  # only the newest commit matters. The emulator lives in its own workflow so it is never cut.
+  group: fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast gate: JVM unit tests and a debug APK in about two minutes, so a red build says why
+  # long before the emulator has booted.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      # Chaquopy builds the app's Python packages at build time with a Python of the same minor
+      # version, so this step is what makes the build reproducible instead of depending on
+      # whichever python3 the runner image happens to ship.
+      - name: Python for Chaquopy
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      # The retry rule is what decides whether a red gate means a failing test or a lost download,
+      # so it is checked before it is trusted. Seconds, no Gradle.
+      - name: Test the retry rule
+        run: bash .github/scripts/gradle-retry-selftest.sh
+
+      - name: Unit tests
+        run: bash .github/scripts/gradle-retry.sh ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      # The instrumented tests are compiled only by the emulator workflow, which spends half an
+      # hour booting before a typo in a test file shows up as a red suite. Compiling them here
+      # costs about a minute and turns that into a fast-gate failure. Always: a broken test file
+      # and a failing unit test are separate facts, and neither hides the other.
+      - name: Compile the instrumented tests
+        if: always()
+        run: bash .github/scripts/gradle-retry.sh ./gradlew compileDebugAndroidTestKotlin --no-daemon --stacktrace
+
+      - name: Build debug APK
+        # Also always: the APK is how the app's size is measured, and the Python runtime is the
+        # first change that adds tens of megabytes to it. A red unit test must not hide the number.
+        if: always()
+        run: bash .github/scripts/gradle-retry.sh ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Job summary
+        if: always()
+        run: |
+          python3 .github/scripts/test-summary.py "Unit tests (JVM)" \
+            "app/build/test-results/testDebugUnitTest/TEST-*.xml" >> "$GITHUB_STEP_SUMMARY"
+
+      # The APK we hand over is this artifact and nothing else: it comes from the same job that
+      # ran the unit tests, and its name carries the commit it was built from.
+      # An upload is never worth failing a run that already proved something: the store can be full,
+      # and a red build for that reason says nothing about the code.
+      - name: Upload debug APK
+        continue-on-error: true
+        # Always: the APK is also how the app's size is measured, and a red unit test should not
+        # hide the artifact that says how much Python added to it. The job still fails, so nothing
+        # is green because of this.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: musaed-debug-apk-${{ github.sha }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
