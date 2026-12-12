@@ -37,6 +37,21 @@ object SkillSelection {
     fun token(name: String): String =
         name.trim().lowercase().replace(Regex("\\s+"), "-").trim('-')
 
+    /**
+     * The token that names a skill inside its component: `/finance:reconciliation`.
+     *
+     * Claude namespaces every component under its plugin, so two plugins can both ship a skill
+     * called `reconciliation` and both stay reachable. The bare name still works while it is
+     * unambiguous; this is what settles it when it is not.
+     */
+    fun qualified(component: String, name: String): String = token("$component:$name")
+
+    /** True when a token names this skill through its component. */
+    fun matchesQualified(component: String, name: String, token: String): Boolean {
+        if (component.isBlank()) return false
+        return matches(qualified(component, name), token)
+    }
+
     /** True when a token the user typed names this skill, by name or by slug. */
     fun matches(name: String, token: String): Boolean {
         val needle = token.trim().removePrefix("/").lowercase()
@@ -89,6 +104,29 @@ object SkillInPlay {
 }
 
 /** Turns a stored choice back into the skill body, from whichever store actually holds it. */
+/**
+ * The words a user typed after a skill's name, put where the skill asks for them.
+ *
+ * Claude's skill files say `$ARGUMENTS` where the rest of the command goes. Musaed loaded the body
+ * with the placeholder still in it, so a skill that reads `Reconcile $ARGUMENTS` asked the model to
+ * reconcile the literal string. An empty argument list is substituted too, rather than leaving the
+ * placeholder to be read as content.
+ */
+object SkillArguments {
+
+    const val PLACEHOLDER = "\$ARGUMENTS"
+
+    fun substitute(body: String, arguments: String): String {
+        if (!body.contains(PLACEHOLDER)) return body
+        val clean = arguments.trim()
+        return body.replace(PLACEHOLDER, clean)
+            .lines()
+            .joinToString("\n")
+            .replace(Regex("[ \t]+\n"), "\n")
+            .trimEnd()
+    }
+}
+
 object SkillResolution {
 
     fun body(
