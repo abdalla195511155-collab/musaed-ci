@@ -4,10 +4,12 @@ import android.content.Context
 import dev.musaed.app.data.composer.ConversationSkill
 import dev.musaed.app.data.composer.SelectedSkill
 import dev.musaed.app.data.composer.SkillInPlay
+import dev.musaed.app.data.composer.SkillArguments
 import dev.musaed.app.data.composer.SkillResolution
 import dev.musaed.app.data.composer.SkillSelection
 import dev.musaed.app.data.extensions.ExtensionGateway
 import dev.musaed.app.data.extensions.ExtensionSkills
+import dev.musaed.app.data.extensions.SkillPolicy
 import dev.musaed.app.data.python.CodeRunner
 import dev.musaed.app.data.python.PythonRuntime
 import dev.musaed.app.data.python.PythonTool
@@ -65,16 +67,27 @@ class ChatRepository(
     /** The Python behind run_python. A test passes a fake so no interpreter is needed. */
     private val codeRunner: CodeRunner = PythonRuntime(context),
     /** How long a connector gets to list its tools before the turn goes on without them. */
-    private val toolLookupTimeoutMs: Long = TOOL_LOOKUP_TIMEOUT_MS
+    private val toolLookupTimeoutMs: Long = TOOL_LOOKUP_TIMEOUT_MS,
+    /** How long an approval card waits for an answer. A test passes a short one. */
+    private val approvalTimeoutMs: Long = APPROVAL_TIMEOUT_MS
 ) {
     private val appContext = context.applicationContext
     private val storeFile = File(appContext.filesDir, "conversations.json")
 
-    /** One writer thread for the transcript file, so writes land in the order they were taken. */
-    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "musaed-transcripts").apply { isDaemon = true }
-    }
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    /**
+     * The transcript file's writer: the encode and the write happen on its thread, in the order the
+     * changes were made. The caller only takes the snapshot.
+     */
+    private val writer = TranscriptWriter(
+        storeFile = storeFile,
+        json = json,
+        onFailure = { message -> noteSaveFailure(message) }
+    )
+
+    /** True once the transcript's failure has been said, so a full disk does not repeat itself. */
+    private var saveFailureNoted = false
 
     private val _conversations = MutableStateFlow<List<Conversation>>(emptyList())
     val conversations: StateFlow<List<Conversation>> = _conversations.asStateFlow()
@@ -241,6 +254,8 @@ class ChatRepository(
         for (skill in pluginSkills.names()) {
             add(SkillSelection.token(skill.first))
             add(skill.first.trim().lowercase())
+            // The component-qualified form, so a name two plugins share is still reachable.
+            add(SkillSelection.qualified(skill.second, skill.first))
         }
     }
 
@@ -263,9 +278,10 @@ class ChatRepository(
             }
         }
         pluginSkills.enabled().forEach { record ->
-            record.skills.filter {
+            record.skills.filter { it.userInvocable }.filter {
                 SkillSelection.matches(it.name, token) ||
-                    SkillSelection.matches(it.folder.substringAfterLast('/'), token)
+                    SkillSelection.matches(it.folder.substringAfterLast('/'), token) ||
+                    SkillSelection.matchesQualified(record.name, it.name, token)
             }.forEach { skill ->
                 found += SelectedSkill(
                     SkillSelection.pluginSkillId(record.id, skill.entryPath), skill.name, record.name
@@ -298,6 +314,11 @@ class ChatRepository(
         val candidates = candidatesForToken(token)
         return when {
             candidates.size == 1 -> null
+            // A skill the plugin hid from `/` is not a typo and not switched off: it is the
+            // model's, and the user is told which of the three it is.
+            token.trim().removePrefix("/").lowercase() in pluginSkills.hiddenNames() ->
+                "المهارة «/$token» مش للاستخدام المباشر: صاحب الإضافة خبّاها، والموديل بيستخدمها " +
+                    "لوحده لما الطلب يطابق اللي بتعمله."
             candidates.isEmpty() -> if (isKnownToken(token)) {
                 "المهارة «/$token» مقفولة. فعّلها الأول من شاشة المهارات أو الإضافات."
             } else {
@@ -449,10 +470,20 @@ class ChatRepository(
         }
         if (connectorsUnavailable) {
             systemPrompt += "\n\n" + TOOLS_UNAVAILABLE_RULE
+            // Which ones did not answer is knowable: the configured connectors that are not in the
+            // answer. A user told only that "a connector refused" has nothing to go and fix, so the
+            // line names them.
+            val answered = lookup.orEmpty().keys.map { ToolBridge.normalize(it) }.toSet()
+            val silent = mcp.servers().map { it.name }.filter { ToolBridge.normalize(it) !in answered }
+            val who = when {
+                silent.isEmpty() -> "الكونكتورز المفعّلة"
+                silent.size == 1 -> "الكونكتور ${silent.first()}"
+                else -> "الكونكتورز ${silent.joinToString("، ")}"
+            }
             val why = if (failedToAnswer) {
-                "الكونكتورز المفعّلة مش ردّت: ${mcp.lastError}."
+                "$who مش ردّت: ${mcp.lastError}."
             } else {
-                "الكونكتورز المفعّلة مش ردّت في ${toolLookupTimeoutMs / 1000} ثانية."
+                "$who مش ردّت في ${toolLookupTimeoutMs / 1000} ثانية."
             }
             setMessages(
                 _messages.value + ChatMessage(
@@ -477,6 +508,21 @@ class ChatRepository(
                 ),
                 settings.settings.value.toolPolicies
             )
+
+        // A skill can name its own model and the tools it is allowed to use. Its word is the
+        // narrowest one that applies to this turn, and an empty list means "no restriction", which
+        // is Claude's default - not "no tools at all".
+        val policy = skillPolicy(_selected.value)
+        val offeredTools = policy?.allowedTools?.takeIf { it.isNotEmpty() }?.let { allowed ->
+            val wanted = allowed.map { it.trim().lowercase() }.toSet()
+            tools.mapValues { (server, list) ->
+                list.filter { tool ->
+                    tool.name.lowercase() in wanted ||
+                        ToolBridge.qualified(server, tool.name).lowercase() in wanted
+                }
+            }.filterValues { it.isNotEmpty() }
+        } ?: tools
+        val modelOverride = policy?.model?.takeIf { it.isNotBlank() }
 
         var lastError: String? = null
         // Every key that failed this turn, so the final line can say which were tried and why.
@@ -512,17 +558,31 @@ class ChatRepository(
                         }
                         val toolUses = mutableListOf<StreamEvent.ToolUse>()
                         var truncated: StreamEvent.Truncated? = null
-                        val history = _messages.value.filter {
-                            it.id != assistantForRound && it.role != ChatMessage.Role.SYSTEM
-                        }
+                        val history = forWire(
+                            _messages.value.filter {
+                                it.id != assistantForRound && it.role != ChatMessage.Role.SYSTEM
+                            }
+                        )
 
-                        client.stream(key, systemPrompt, history, if (closing) emptyMap() else tools).collect { event ->
+                        // Fragments arrive per token; the list is rebuilt per flush, not per token.
+                        val streamed = StreamBuffer()
+                        fun appendToAnswer(text: String) {
+                            if (text.isEmpty()) return
+                            updateMessage(assistantForRound) { current ->
+                                current.copy(content = current.content + text, servedBy = key.label)
+                            }
+                        }
+                        client.stream(
+                            key,
+                            systemPrompt,
+                            history,
+                            if (closing) emptyMap() else offeredTools,
+                            modelOverride
+                        ).collect { event ->
                             when (event) {
                                 is StreamEvent.Delta -> {
                                     textFromThisKey += event.text.length
-                                    updateMessage(assistantForRound) { current ->
-                                        current.copy(content = current.content + event.text, servedBy = key.label)
-                                    }
+                                    streamed.add(event.text)?.let { appendToAnswer(it) }
                                 }
 
                                 is StreamEvent.ToolUse -> toolUses += event
@@ -530,6 +590,8 @@ class ChatRepository(
                                 else -> Unit
                             }
                         }
+                        // Whatever the buffer still holds goes in before the turn looks at the answer.
+                        appendToAnswer(streamed.take())
 
                         // The provider ran out of output tokens. Whatever came back stops mid-word or
                         // mid-call, so the user is told the answer is short instead of being handed a
@@ -594,7 +656,8 @@ class ChatRepository(
                                 )
                             }
                             val startedAt = System.currentTimeMillis()
-                            val result = runTool(use, tools)
+                            val run = runTool(use, tools)
+                            val result = run.result
                             opening?.let { (_, step) ->
                                 _progress.value = _progress.value.copy(
                                     steps = TurnSteps.finish(
@@ -616,7 +679,7 @@ class ChatRepository(
                                     ),
                                     result = result.text.take(2000),
                                     isError = result.isError,
-                                    decision = if (result.text.contains("declined")) "deny" else "allow",
+                                    decision = run.decision.wire,
                                     durationMs = System.currentTimeMillis() - startedAt
                                 )
                             )
@@ -727,6 +790,26 @@ class ChatRepository(
     }
 
     /**
+     * What is sent back to the provider, which is not the same as what the user keeps.
+     *
+     * A tool result stays whole in the transcript so the user can read it later, but a
+     * reconciliation answer runs to 200,000 characters and every later turn in that conversation
+     * re-sent all of it: the same prompt, paid for on every message, and the fastest way to reach
+     * the provider's context limit. The cap is on the wire only, and the cut is said out loud so
+     * the model knows it is looking at a part of the result rather than all of it.
+     */
+    internal fun forWire(messages: List<ChatMessage>): List<ChatMessage> = messages.map { message ->
+        if (message.role == ChatMessage.Role.TOOL && message.content.length > MAX_TOOL_RESULT_CHARS) {
+            message.copy(
+                content = message.content.take(MAX_TOOL_RESULT_CHARS) +
+                    "\n\n[اقتطعت هنا: النتيجة الأصلية أطول، والباقي موجود في السجل عند المستخدم.]"
+            )
+        } else {
+            message
+        }
+    }
+
+    /**
      * The words for a turn the user made by attaching files and picking a skill, without typing
      * anything. The skill body already says what to do with them, so this only names what arrived
      * and which skill it is for: the user should never have to write a prompt to get a skill to
@@ -746,14 +829,19 @@ class ChatRepository(
     private suspend fun runTool(
         use: StreamEvent.ToolUse,
         tools: Map<String, List<McpTool>>
-    ): McpToolResult {
+    ): ToolRun {
         val call = ToolBridge.parseCall(use.name, use.argumentsJson)
-            ?: return McpToolResult("Unknown tool ${use.name}.", true)
+            ?: return ToolRun(McpToolResult("Unknown tool ${use.name}.", true), ToolDecision.UNKNOWN)
 
         val key = ToolBridge.qualified(call.server, call.tool)
         val policy = settings.settings.value.toolPolicies[key]
         if (policy == "block") {
-            return McpToolResult("The user blocked ${call.tool}.", true)
+            // The policy refused it before the model was ever offered it. Nothing ran, and the row
+            // says blocked, not allow: the call is in the transcript and never reached a server.
+            return ToolRun(
+                McpToolResult("The user blocked ${call.tool}.", true),
+                ToolDecision.BLOCKED
+            )
         }
         val tool = tools.entries
             .firstOrNull { ToolBridge.normalize(it.key) == call.server }
@@ -775,7 +863,7 @@ class ChatRepository(
                 code = if (call.tool == PythonTool.TOOL) ApprovalPreview.code(use.argumentsJson) else ""
             )
             val allowed = try {
-                kotlinx.coroutines.withTimeoutOrNull(APPROVAL_TIMEOUT_MS) { gate.await() }
+                kotlinx.coroutines.withTimeoutOrNull(approvalTimeoutMs) { gate.await() }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } finally {
@@ -783,13 +871,34 @@ class ChatRepository(
                 _approval.value = null
             }
             if (allowed != true) {
-                return McpToolResult(
-                    if (allowed == null) "No answer in time, so ${call.tool} was not run."
-                    else "The user declined to run ${call.tool}.",
-                    true
+                // Two different things, and the audit row has to tell them apart: the user said no,
+                // or nobody said anything before the card expired. Both leave the tool unrun.
+                val decision = if (allowed == null) ToolDecision.NO_ANSWER else ToolDecision.DECLINED
+                return ToolRun(
+                    McpToolResult(
+                        if (allowed == null) "No answer in time, so ${call.tool} was not run."
+                        else "The user declined to run ${call.tool}.",
+                        true
+                    ),
+                    decision
                 )
             }
         }
+
+        // Past this line the call runs. What the row records is the decision that let it, taken
+        // here rather than inferred from the answer that comes back.
+        val decided = if (mustAsk) ToolDecision.APPROVED else ToolDecision.ALLOWED
+        return ToolRun(runDecided(call), decided)
+    }
+
+    /**
+     * The call itself, once it is decided it may run.
+     *
+     * Split out of [runTool] so every way a call can end - a local tool, a component's, a
+     * connector's, a connector that failed - comes back through the one place that knows what
+     * decision let it run.
+     */
+    private suspend fun runDecided(call: ToolBridge.ToolCall): McpToolResult {
 
         // A skill's own reference file is local data, so it is read here instead of over MCP.
         if (call.server == SkillFiles.SERVER) {
@@ -937,9 +1046,13 @@ class ChatRepository(
             pluginSkills.catalog().takeIf { it.isNotBlank() }?.let { add(it) }
         }.joinToString("\n")
         if (catalog.isNotBlank()) {
-            parts += "## Available skills\n$catalog\n\nInvoke one by starting your message with " +
-                "/skill-name. If a skill points at a reference file, read that one file with " +
-                "${SkillFiles.qualifiedName()}."
+            parts += "## Available skills\n$catalog\n\n" +
+                "A skill is a set of instructions for one kind of work. Each line gives its name, " +
+                "what it does, and the file that holds it. When the request matches what a skill " +
+                "does, read that file with ${SkillFiles.qualifiedName()} and follow it before you " +
+                "start. If a skill points at a reference file, read that one file the same way. " +
+                "The user can also name a skill directly with /skill-name, which loads it for the " +
+                "turn."
         }
 
         val lower = userText.lowercase()
@@ -949,25 +1062,27 @@ class ChatRepository(
         // identity he picked when it came from the list, otherwise the single skill it matched.
         mentionedSkill?.let { token ->
             val picked = selectedSkill?.takeIf { SkillSelection.matches(it.name, token) }
+            // The words typed after the token are what the skill's `$ARGUMENTS` stands for.
             val block = if (picked != null) {
-                skillBody(picked)?.let { "## Skill: ${picked.name}\n$it" }
+                skillBody(picked)?.let {
+                    "## Skill: ${picked.name}\n" + SkillArguments.substitute(it, userText)
+                }
             } else {
-                resolveSkillBlock(token)
+                resolveSkillBlock(token)?.let { SkillArguments.substitute(it, userText) }
             }
             if (block != null) loaded += block
         }
 
-        // A skill named in the text with no token: by name, across every source, as before.
+        // A skill whose name happens to appear in the text is not a skill the user asked for:
+        // choosing is the model's job now, from the description, by reading the file. Add-ons are
+        // the exception because their skill bodies live in memory with no file to read, so a name
+        // in the message is still the only way to reach one.
         if (lower.isNotBlank()) {
-            skills.enabledSkills().forEach { skill ->
-                if (lower.contains(skill.name.lowercase())) loaded += skill.promptBlock()
-            }
             addOns.enabledSkillBodies().forEach { skill ->
                 if (lower.contains(skill.name.lowercase())) {
                     loaded += "## Skill: ${skill.name}\n${skill.body}"
                 }
             }
-            pluginSkills.bodies(lower, null).forEach { loaded += it }
         }
 
         val distinct = loaded.distinct()
@@ -980,7 +1095,8 @@ class ChatRepository(
         val loadedThisTurn = mentionedSkill != null && selectedSkill != null &&
             SkillSelection.matches(selectedSkill.name, mentionedSkill)
         if (selectedSkill != null && !loadedThisTurn) {
-            val body = skillBody(selectedSkill)
+            // A later turn carries no arguments, and the placeholder must not read as content.
+            val body = skillBody(selectedSkill)?.let { SkillArguments.substitute(it, "") }
             parts += if (SkillInPlay.available(body)) SkillInPlay.block(selectedSkill, body!!)
             else SkillInPlay.missing(selectedSkill)
         }
@@ -1012,6 +1128,17 @@ class ChatRepository(
         }
         pluginSkills.resolve(token)?.let { return it }
         return null
+    }
+
+    /** The model and tool limits of the skill in play, when it is an imported plugin's skill. */
+    private fun skillPolicy(skill: SelectedSkill?): SkillPolicy? {
+        if (skill == null) return null
+        if (!skill.id.startsWith(SkillSelection.PLUGIN + ":")) return null
+        val rest = skill.id.removePrefix(SkillSelection.PLUGIN + ":")
+        val recordId = rest.substringBefore(':')
+        val entryPath = rest.substringAfter(':', "")
+        if (recordId.isBlank() || entryPath.isBlank()) return null
+        return pluginSkills.policy(recordId, entryPath)
     }
 
     private fun orderedKeys(): List<ApiKey> {
@@ -1067,15 +1194,32 @@ class ChatRepository(
     }
 
     /**
-     * Encoding is cheap and stays on the caller's thread so the snapshot is taken now; the write
-     * itself goes to one background thread. A whole transcript is too much to touch on the main
-     * thread every time a message lands, and a single writer keeps the snapshots in order.
+     * Hands the transcript to the writer.
+     *
+     * The snapshot is taken here, because it has to be the list as it is now; the encoding and the
+     * write happen on the writer's thread. Encoding the whole history on the caller's thread was
+     * the expensive half of every settled message, and nothing the screen shows needs it to happen
+     * there.
      */
     private fun persist() {
-        val text = runCatching {
-            json.encodeToString(ListSerializer(Conversation.serializer()), forDisk(_conversations.value))
-        }.getOrNull() ?: return
-        runCatching { writer.execute { JsonFile.writeAtomic(storeFile, text) } }
+        writer.save(_conversations.value)
+    }
+
+    /**
+     * Says, in the transcript the user is reading, that this conversation did not reach the disk.
+     *
+     * A save that failed silently is the user's chats gone with no warning, and it is the one thing
+     * the screen cannot show by itself: until the app closes, a conversation that was never written
+     * looks exactly like one that was. The line goes in without going back through [persist],
+     * because that is the path that just failed.
+     */
+    private fun noteSaveFailure(message: String) {
+        if (saveFailureNoted) return
+        saveFailureNoted = true
+        setMessages(
+            _messages.value + ChatMessage(role = ChatMessage.Role.SYSTEM, content = message),
+            persist = false
+        )
     }
 
     private companion object {
@@ -1088,6 +1232,9 @@ class ChatRepository(
          * the honest end of it is visible: reaching the ceiling asks the model to close out.
          */
         const val MAX_TOOL_ROUNDS = 40
+
+        /** How much of one tool result is re-sent to the provider on later turns. */
+        const val MAX_TOOL_RESULT_CHARS = 20_000
 
         /**
          * How long one turn may run. Past this the tools stop and the model is asked to wrap up.
@@ -1149,6 +1296,14 @@ internal fun forDisk(conversations: List<Conversation>): List<Conversation> =
             }
         )
     }
+
+/**
+ * One tool call's outcome, with the decision that let it run.
+ *
+ * The two travel together because the audit row needs both and must not derive one from the
+ * other: what a tool printed is not a record of whether the user allowed it.
+ */
+data class ToolRun(val result: McpToolResult, val decision: ToolDecision)
 
 /** A tool call waiting for the user's yes/no. */
 data class ToolApproval(

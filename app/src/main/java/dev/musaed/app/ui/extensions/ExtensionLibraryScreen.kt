@@ -57,7 +57,6 @@ import dev.musaed.app.data.extensions.ExtensionStore
 import dev.musaed.app.data.extensions.InstallDiff
 import dev.musaed.app.data.extensions.InstallPlan
 import dev.musaed.app.data.extensions.InstallRecord
-import dev.musaed.app.ui.forText
 import dev.musaed.app.data.SettingsStore
 import dev.musaed.app.data.extensions.TrustPolicy
 import kotlinx.coroutines.launch
@@ -76,6 +75,7 @@ fun ExtensionLibraryScreen(
     onImport: () -> Unit
 ) {
     val records by store.records.collectAsState()
+    val damage by store.damaged.collectAsState()
     var openId by remember { mutableStateOf<String?>(null) }
     val open = records.firstOrNull { it.id == openId }
 
@@ -104,6 +104,7 @@ fun ExtensionLibraryScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            dev.musaed.app.ui.DamagedDataBanner(report = damage, onDismiss = store::dismissDamage)
             if (open != null) {
                 ExtensionDetail(
                     record = open,
@@ -263,7 +264,11 @@ private fun ExtensionDetail(
                 Column(Modifier.padding(14.dp)) {
                     Text(record.name, style = MaterialTheme.typography.titleMedium)
                     if (record.description.isNotBlank()) {
-                        AddOnDescription(record.description)
+                        Text(
+                            record.description,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     Spacer(Modifier.height(6.dp))
                     InfoLine("النوع", kindLabel(record.type))
@@ -302,7 +307,7 @@ private fun ExtensionDetail(
                     if (skill.description.isNotBlank()) {
                         Text(
                             skill.description,
-                            style = MaterialTheme.typography.labelSmall.forText(skill.description),
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
