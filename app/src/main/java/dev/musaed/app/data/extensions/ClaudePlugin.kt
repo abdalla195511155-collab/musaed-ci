@@ -31,7 +31,24 @@ data class PluginSkill(
     val description: String,
     val folder: String,
     val entryPath: String,
-    val resources: List<String> = emptyList()
+    val resources: List<String> = emptyList(),
+    /**
+     * Claude's `user-invocable: false`: the skill is the model's to use and is not offered in the
+     * user's `/` list. Absent means true, which is the same default Claude has.
+     */
+    val userInvocable: Boolean = true,
+    /** Claude's `when_to_use`: the situations the skill is for, shown next to the description. */
+    val whenToUse: String = "",
+    /** Claude's `argument-hint`: what to type after the skill's name. */
+    val argumentHint: String = "",
+    /** `disable-model-invocation: true`: the model may not reach for this one by itself. */
+    val modelInvocable: Boolean = true,
+    /** Claude's `model`: the skill runs on this model rather than the conversation's. */
+    val model: String = "",
+    /** Claude's `allowed-tools`: the tools the skill may use while it runs. */
+    val allowedTools: List<String> = emptyList(),
+    /** Claude's `context: fork`: the skill runs in its own context, not in the conversation's. */
+    val fork: Boolean = false
 )
 
 /** An MCP server a plugin pre-configures. An empty url means declared but not configured. */
@@ -254,24 +271,29 @@ object ClaudePluginReader {
         contents: Map<String, String>
     ): List<PluginSkill> = skills.map { skill ->
         val meta = contents[skill.entryPath]?.let { frontMatter(it) }.orEmpty()
+        val invocable = meta["user-invocable"] ?: meta["user_invocable"]
         skill.copy(
             name = meta["name"]?.takeIf { it.isNotBlank() } ?: skill.name,
-            description = meta["description"].orEmpty()
+            // A skill that declares no description is described by the first thing its body says,
+            // the same way the app's own skills are, instead of by the whole plugin's description.
+            description = meta["description"]?.takeIf { it.isNotBlank() }
+                ?: contents[skill.entryPath]?.let { FrontMatter.firstLine(it) }.orEmpty(),
+            userInvocable = !invocable.orEmpty().trim().equals("false", ignoreCase = true),
+            whenToUse = meta["when_to_use"] ?: meta["when-to-use"].orEmpty(),
+            argumentHint = meta["argument-hint"] ?: meta["argument_hint"].orEmpty(),
+            modelInvocable = !(meta["disable-model-invocation"] ?: meta["disable_model_invocation"])
+                .orEmpty().trim().equals("true", ignoreCase = true),
+            model = (meta["model"] ?: "").trim(),
+            fork = (meta["context"] ?: "").trim().equals("fork", ignoreCase = true),
+            allowedTools = (meta["allowed-tools"] ?: meta["allowed_tools"]).orEmpty()
+                .split(',')
+                .map { it.trim().trim('[', ']', '"', '\'') }
+                .filter { it.isNotEmpty() }
         )
     }
 
-    /** YAML front matter of a SKILL.md, for the name and description only. */
-    fun frontMatter(raw: String): Map<String, String> {
-        val normalized = raw.replace("\r\n", "\n")
-        if (!normalized.startsWith("---")) return emptyMap()
-        val end = normalized.indexOf("\n---", startIndex = 3)
-        if (end <= 0) return emptyMap()
-        return normalized.substring(3, end).lineSequence().mapNotNull { line ->
-            val index = line.indexOf(':')
-            if (index <= 0) null
-            else line.substring(0, index).trim() to line.substring(index + 1).trim().trim('"', '\'')
-        }.toMap()
-    }
+    /** YAML front matter of a SKILL.md: quoted values, block scalars, lists, nested keys. */
+    fun frontMatter(raw: String): Map<String, String> = FrontMatter.parse(raw)
 
     private fun JsonObject.str(key: String): String? {
         val element = this[key] ?: return null
