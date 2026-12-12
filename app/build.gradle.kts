@@ -22,13 +22,24 @@ android {
         versionName = ciBuild?.let { "1.48.$it" } ?: "1.48.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Python 3.12 and newer is 64-bit only: arm64 for the phone, x86_64 for the emulator.
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        // -Parm64Only builds what a phone actually downloads, with the emulator's ABI left out,
+        // so the cost of shipping both can be measured instead of estimated. Nothing else about
+        // the build changes, and no ordinary build passes the property.
+        val arm64Only = providers.gradleProperty("arm64Only").isPresent
+        ndk { abiFilters += if (arm64Only) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64") }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // An unsigned APK cannot be installed at all, so a release that is only meant to be
+            // put on a phone tonight is signed with the debug key, and only when the build asks
+            // for it: -PdebugSign. An ordinary release build is untouched, and a real signing key
+            // is still the only thing that ships to a store.
+            if (providers.gradleProperty("debugSign").isPresent) {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -48,6 +59,11 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // A test that measures something prints the number, and the number has to land in the gate
+        // log: "before and after" is only evidence if it can be read off the run that proved it.
+        unitTests.all { test ->
+            test.testLogging { showStandardStreams = true }
+        }
     }
 
     packaging {
@@ -121,13 +137,6 @@ tasks.withType<Test>().configureEach {
         "robolectric.dependency.dir",
         layout.buildDirectory.dir("robolectric-jars").get().asFile.absolutePath
     )
-    // A failing assertion has to say what it saw, in the job log. Without this the log holds only
-    // "AssertionError at Line 36" and the numbers that would explain it stay inside an XML report
-    // that no longer survives an upload that fails.
-    testLogging {
-        events("failed")
-        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
-    }
 }
 
 /**
